@@ -1,0 +1,16 @@
+千行远程客户端（QianHang Remote）
+=================================
+
+本程序基于 RustDesk（https://github.com/rustdesk/rustdesk）修改，
+上游版权归 Purslane Tech Pte. Ltd. 及 RustDesk 贡献者所有。
+本仓库整体按 AGPL-3.0 发布，许可证见 LICENCE。
+
+主要修改：
+- 品牌：应用名/图标/Windows 文件属性（src/qianhang.rs、res/、flutter/）
+- 默认服务器：构建期 QHD_REMOTE_SERVER / QHD_RELAY_SERVER / QHD_REMOTE_KEY
+- 中继计费 broker：relay.prepare/activate/status/stop（src/qianhang.rs、src/client/io_loop.rs）
+
+源码公示：
+- 上游：https://github.com/rustdesk/rustdesk
+- 本 fork：发布前填入公开仓库或平台公开源码页均可（Gitee/GitHub 只是推荐载体），
+  每个安装包对应一个版本/标签，源码必须能构建出该安装包，且接收者无需登录即可获取。
