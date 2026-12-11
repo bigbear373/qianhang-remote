@@ -239,6 +239,16 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Ensure unzip for flutter-action
+        # 新仓库首次构建没有 Flutter toolcache 命中，subosito/flutter-action 会下载
+        # SDK 并调用 unzip；windows-2022 runner 的 Git Bash 里没有 unzip 时安装会
+        # 静默失败（step 仍绿，后续 flutter 命令全部找不到）。
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install unzip -y --no-progress --limit-output
+          if (-not (Get-Command unzip.exe -ErrorAction SilentlyContinue)) { throw 'unzip install failed' }
+
       - name: Install flutter
         id: flutter
         # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
