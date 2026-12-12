@@ -2317,7 +2317,17 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
     let Some(rs_pk) = rs_pk else {
         bail!("Handshake failed: invalid public key from rendezvous server");
     };
-    match timeout(READ_TIMEOUT, conn.next()).await? {
+    let first = match timeout(READ_TIMEOUT, conn.next()).await {
+        Ok(v) => v,
+        Err(_) if !crate::common::is_rustdesk() => {
+            // 千行远程：hbbs 1.1.16 及更早版本不会主动发起 KeyExchange，
+            // 按老协议继续（不加密 rendezvous 连接），否则注册会一直超时。
+            log::info!("rendezvous server sent no key exchange; using legacy protocol");
+            return Ok(false);
+        }
+        Err(e) => bail!("Timed out waiting for key exchange: {e}"),
+    };
+    match first {
         Some(Ok(bytes)) => {
             if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
                 match msg_in.union {

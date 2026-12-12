@@ -77,6 +77,8 @@ pub fn apply_defaults() {
     set_default("key", key);
     set_default("api-server", api.clone());
     set_default(OPTION_API, api);
+    // hbbs 1.1.16 不处理 UDP 上的 RegisterPk（只支持 TCP/WS），默认走 TCP 注册。
+    set_default("disable-udp", Some("Y".to_owned()));
 }
 
 #[derive(Clone)]
