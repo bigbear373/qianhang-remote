@@ -2677,6 +2677,18 @@ class _AboutState extends State<_About> {
                     translate('Website'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
+              InkWell(
+                  onTap: () {
+                    launchUrlString(
+                        'https://github.com/bigbear373/qianhang-remote');
+                  },
+                  child: Text(
+                    'https://github.com/bigbear373/qianhang-remote',
+                    style: linkStyle,
+                  ).marginSymmetric(vertical: 4.0)),
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: loadPowered(context)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:
