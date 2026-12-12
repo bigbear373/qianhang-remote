@@ -41,6 +41,23 @@ type Message = RendezvousMessage;
 
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
 
+// hbbs 对同一公网 IP 有 RegisterPk 限流（60 秒内 >30 次返回 TOO_FREQUENT）。
+// 客户端持续重试会让 60 秒清零窗口永远到不了；收到后停发 65 秒再试。
+static TOO_FREQUENT_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn register_backoff_active() -> bool {
+    TOO_FREQUENT_UNTIL
+        .lock()
+        .map(|t| t.map(|x| x > Instant::now()).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn set_register_backoff() {
+    if let Ok(mut t) = TOO_FREQUENT_UNTIL.lock() {
+        *t = Some(Instant::now() + Duration::from_secs(65));
+    }
+}
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -575,7 +592,14 @@ impl RendezvousMediator {
                         #[cfg(target_os = "android")]
                         notify_android_needs_deploy();
                     }
-                    _ => {
+                    Ok(register_pk_response::Result::TOO_FREQUENT) => {
+                        log::warn!("RegisterPk TOO_FREQUENT; backing off 65s");
+                        set_register_backoff();
+                    }
+                    Ok(other) => {
+                        log::warn!("RegisterPk rejected: {:?}", other);
+                    }
+                    Err(_) => {
                         log::error!("unknown RegisterPkResponse");
                     }
                 }
@@ -1296,6 +1320,9 @@ impl RendezvousMediator {
     }
 
     async fn register_pk(&mut self, socket: Sink<'_>) -> ResultType<()> {
+        if register_backoff_active() {
+            return Ok(());
+        }
         // Throttle register_pk when the device is awaiting deployment: server
         // already told us we're not in its db; sending more often than every
         // DEPLOY_RETRY_INTERVAL ms is wasted traffic until the operator runs
@@ -1343,6 +1370,9 @@ impl RendezvousMediator {
     }
 
     async fn register_peer(&mut self, socket: Sink<'_>) -> ResultType<()> {
+        if register_backoff_active() {
+            return Ok(());
+        }
         let solving = SOLVING_PK_MISMATCH.lock().await;
         if !(solving.is_empty() || *solving == self.host) {
             return Ok(());
