@@ -65,6 +65,13 @@ fn json_str(cfg: &Option<Value>, key: &str) -> Option<String> {
 /// 不覆盖用户手动改过的服务器；后续版本可改为 OVERWRITE_SETTINGS 强制锁定。
 pub fn apply_defaults() {
     *config::APP_NAME.write().unwrap() = APP_NAME.to_owned();
+    // 千行远程是应用内便携分发的客户端，不提供 RustDesk 的系统安装/服务安装；
+    // 隐藏主界面「未安装版本/UAC」横幅和安装入口，避免误导用户。
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .entry("disable-installation".to_owned())
+        .or_insert_with(|| "Y".to_owned());
     let cfg = qianhang_json();
     let server =
         json_str(&cfg, "server").or_else(|| option_env!("QHD_REMOTE_SERVER").map(str::to_owned));
