@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use hbb_common::anyhow::{anyhow, bail, Result};
 use hbb_common::config;
 use serde_json::{json, Value};
 
