@@ -2508,7 +2508,7 @@ pub fn main_has_active_sessions() -> SyncReturn<bool> {
     #[cfg(not(target_os = "ios"))]
     {
         SyncReturn(crate::flutter::sessions::has_sessions_running(
-            crate::client::ConnType::DEFAULT_CONN,
+            hbb_common::rendezvous_proto::ConnType::DEFAULT_CONN,
         ))
     }
     #[cfg(target_os = "ios")]
