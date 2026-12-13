@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use hbb_common::anyhow::{anyhow, bail, Result};
 use hbb_common::config;
+use hbb_common::log;
 use serde_json::{json, Value};
 
 const OPTION_API: &str = "qhd-remote-api";
