@@ -75,6 +75,13 @@ pub fn apply_defaults() {
         .unwrap()
         .entry("disable-installation".to_owned())
         .or_insert_with(|| "Y".to_owned());
+    // 账号登录/通讯录尚未对接平台（/api/login-options 未实现），
+    // 隐藏客户端自带的登录/账号入口，避免用户点击后看到解析错误。
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .entry("disable-account".to_owned())
+        .or_insert_with(|| "Y".to_owned());
     let cfg = qianhang_json();
     let server =
         json_str(&cfg, "server").or_else(|| option_env!("QHD_REMOTE_SERVER").map(str::to_owned));
@@ -222,6 +229,18 @@ fn broker_config() -> Option<BrokerConfig> {
 /// 是否配置了中继计费；未配置时保持现有直连/中继行为（开发/自建场景）。
 pub fn broker_enabled() -> bool {
     broker_config().is_some()
+}
+
+/// 免费模式（没有中继计费配置）不允许静默回退中继，避免不扣费使用中继。
+pub fn block_relay_without_billing() -> bool {
+    !broker_enabled()
+}
+
+/// 免费模式直连失败时给用户的提示（带原因，指向中继付费）。
+pub fn no_relay_hint(reason: &str) -> String {
+    format!(
+        "直连失败（{reason}）。免费模式不会自动走中继，请返回千行远程应用选择「中继付费」后重新连接。"
+    )
 }
 
 /// 一次中继会话。prepare 成功后持有；直连成功 cancel，中继成功 activate 后计时。

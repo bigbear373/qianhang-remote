@@ -1126,26 +1126,28 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
-                        connect_futures.push(
-                            async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
-                                    false,
-                                ))
-                            }
-                            .boxed(),
-                        );
+                        if !crate::qianhang::block_relay_without_billing() {
+                            let fut = Self::create_relay(
+                                &peer,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key,
+                                conn_type,
+                                my_addr.is_ipv4(),
+                            );
+                            connect_futures.push(
+                                async move {
+                                    let conn = fut.await?;
+                                    Ok((
+                                        conn,
+                                        None,
+                                        if use_ws() { "WebSocket" } else { "Relay" },
+                                        false,
+                                    ))
+                                }
+                                .boxed(),
+                            );
+                        }
                         // Keep the adopted offerer in a guard that stays armed across the race AND
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
@@ -1194,7 +1196,13 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, kcp, mut typ, mut direct) = match race_result {
+                            Ok(v) => v,
+                            Err(e) if crate::qianhang::block_relay_without_billing() => {
+                                bail!("{}", crate::qianhang::no_relay_hint(&e.to_string()));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let pk = match Self::secure_connection(
@@ -1207,6 +1215,9 @@ impl Client {
                         {
                             Ok(pk) => pk,
                             Err(e) if typ == "WebRTC" => {
+                                if crate::qianhang::block_relay_without_billing() {
+                                    bail!("{}", crate::qianhang::no_relay_hint(&e.to_string()));
+                                }
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1550,6 +1561,14 @@ impl Client {
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+            if crate::qianhang::block_relay_without_billing() {
+                let reason = conn
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "当前启动方式要求中继".to_owned());
+                bail!("{}", crate::qianhang::no_relay_hint(&reason));
+            }
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
@@ -1583,7 +1602,10 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e) if typ == "WebRTC"
+                && !relay_server.is_empty()
+                && !crate::qianhang::block_relay_without_billing() =>
+            {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1626,6 +1648,10 @@ impl Client {
                         );
                     }
                 }
+            }
+            Err(e) if crate::qianhang::block_relay_without_billing() => {
+                interface.update_direct(Some(direct));
+                bail!("{}", crate::qianhang::no_relay_hint(&e.to_string()));
             }
             Err(e) => {
                 // this direct is mainly used by on_establish_connection_error, so we update it here before bail
