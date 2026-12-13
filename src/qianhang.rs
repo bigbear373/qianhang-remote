@@ -12,6 +12,8 @@
 //!   qhd-remote-key        用户 qhdok_ 密钥（自动开通/绑定）
 //!   qhd-remote-max-minutes 单会话最大分钟数，默认 60
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use hbb_common::anyhow::{anyhow, bail, Result};
@@ -86,6 +88,86 @@ pub fn apply_defaults() {
     set_default(OPTION_API, api);
     // 开源 hbbs 只通过 UDP 21116 管理在线注册（TCP 上 RegisterPk 返回 NOT_SUPPORT），
     // 保持上游默认的 UDP 注册，不要设置 disable-udp。
+    start_device_heartbeat();
+}
+
+static DEVICE_HEARTBEAT_STARTED: AtomicBool = AtomicBool::new(false);
+static ACCOUNT_NAME: RwLock<String> = RwLock::new(String::new());
+
+/// 返回账号昵称（设备心跳响应写入；空串表示未登录或未绑定）。
+pub fn account_name() -> String {
+    ACCOUNT_NAME.read().unwrap().clone()
+}
+
+/// 已登录桌面端启动客户端时，宿主注入 QHD_REMOTE_DEVICE_TOKEN。
+/// 后台每 60 秒上报 peer_id/名称/系统，把设备绑定到账号并刷新在线状态；
+/// 独立启动（没有令牌）时什么都不做，不影响连接。
+pub fn start_device_heartbeat() {
+    if DEVICE_HEARTBEAT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let token = std::env::var("QHD_REMOTE_DEVICE_TOKEN").unwrap_or_default();
+    if token.trim().is_empty() {
+        return;
+    }
+    let api = std::env::var("QHD_REMOTE_API")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let v = config::Config::get_option("api-server").trim().to_owned();
+            if v.is_empty() {
+                DEFAULT_API.to_owned()
+            } else {
+                v
+            }
+        });
+    let url = format!("{}/user/remote/device/register", api.trim_end_matches('/'));
+    let header = format!("Authorization: Bearer {}", token.trim());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        loop {
+            let id = config::Config::get_id();
+            if !id.trim().is_empty() {
+                let body = json!({
+                    "peer_id": id,
+                    "name": crate::common::hostname(),
+                    "platform": std::env::consts::OS,
+                    "version": client_version(),
+                })
+                .to_string();
+                match crate::post_request_sync(url.clone(), body, &header) {
+                    Ok(text) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            let name = v
+                                .get("data")
+                                .unwrap_or(&v)
+                                .get("account")
+                                .and_then(|a| a.get("nickname"))
+                                .and_then(|n| n.as_str())
+                                .unwrap_or("");
+                            if !name.is_empty() {
+                                *ACCOUNT_NAME.write().unwrap() = name.to_owned();
+                            }
+                        }
+                    }
+                    Err(e) => log::debug!("device heartbeat failed: {}", e),
+                }
+            }
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+}
+
+/// 设备列表展示的客户端版本：优先读 exe 同目录 `version.txt`（应用包发布版本）。
+fn client_version() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("version.txt")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::VERSION.to_owned())
 }
 
 #[derive(Clone)]
@@ -94,6 +176,8 @@ struct BrokerConfig {
     product: String,
     key: String,
     max_minutes: u32,
+    /// 来源应用包 ID（pa_...）：让「我的消费」把中继订单归到千行远程应用。
+    app_id: String,
 }
 
 /// 环境变量优先（桌面宿主拉起客户端时注入，密钥不落盘），其次读客户端配置。
@@ -121,11 +205,16 @@ fn broker_config() -> Option<BrokerConfig> {
         .parse::<u32>()
         .unwrap_or(60)
         .clamp(1, 1440);
+    let app_id = std::env::var("QHD_REMOTE_APP_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     Some(BrokerConfig {
         api,
         product,
         key,
         max_minutes,
+        app_id,
     })
 }
 
@@ -148,12 +237,13 @@ impl RelaySession {
         let Some(cfg) = broker_config() else {
             return Ok(None);
         };
-        let out = mcp_call(
-            &cfg,
-            "relay.prepare",
-            json!({ "peer_id": peer_id, "max_minutes": cfg.max_minutes }),
-        )
-        .await?;
+        let mut args = json!({ "peer_id": peer_id, "max_minutes": cfg.max_minutes });
+        if !cfg.app_id.is_empty() {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("app_id".to_owned(), Value::String(cfg.app_id.clone()));
+            }
+        }
+        let out = mcp_call(&cfg, "relay.prepare", args).await?;
         let session_id = out
             .get("session_id")
             .and_then(Value::as_str)
