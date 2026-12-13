@@ -234,6 +234,8 @@ class _ConnectionPageState extends State<ConnectionPage>
     Get.put<TextEditingController>(_idEditingController);
     Get.put<IDTextEditingController>(_idController);
     windowManager.addListener(this);
+    // 有活动连接时关闭主窗口要二次确认；确认后再放行关闭。
+    windowManager.setPreventClose(true);
   }
 
   @override
@@ -281,10 +283,47 @@ class _ConnectionPageState extends State<ConnectionPage>
         : windowResizeEdgeSize;
   }
 
+  bool _closeDialogShowing = false;
+
   @override
-  void onWindowClose() {
+  void onWindowClose() async {
     super.onWindowClose();
-    bind.mainOnMainWindowClose();
+    if (_closeDialogShowing) return;
+    // 没有活动连接：直接走原关闭流程。
+    if (!bind.mainHasActiveSessions()) {
+      bind.mainOnMainWindowClose();
+      await windowManager.setPreventClose(false);
+      await windowManager.close();
+      return;
+    }
+    _closeDialogShowing = true;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('关闭客户端'),
+          content: const Text('当前有连接通道，关闭客户端会中断连接。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('关闭'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) {
+        bind.mainOnMainWindowClose();
+        await windowManager.setPreventClose(false);
+        await windowManager.close();
+      }
+    } finally {
+      _closeDialogShowing = false;
+    }
   }
 
   void onFocusChanged() {

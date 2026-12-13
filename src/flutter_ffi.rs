@@ -2503,6 +2503,20 @@ pub fn main_on_main_window_close() {
     crate::portable_service::client::drop_portable_service_shared_memory();
 }
 
+/// 主窗口关闭前询问用：当前是否有远程连接会话在跑。
+pub fn main_has_active_sessions() -> SyncReturn<bool> {
+    #[cfg(not(target_os = "ios"))]
+    {
+        SyncReturn(crate::flutter::sessions::has_sessions_running(
+            crate::client::ConnType::DEFAULT_CONN,
+        ))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        SyncReturn(false)
+    }
+}
+
 pub fn main_current_is_wayland() -> SyncReturn<bool> {
     SyncReturn(current_is_wayland())
 }

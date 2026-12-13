@@ -1662,6 +1662,10 @@ class RustdeskImpl {
     throw UnimplementedError("mainOnMainWindowClose");
   }
 
+  bool mainHasActiveSessions({dynamic hint}) {
+    return false;
+  }
+
   bool mainCurrentIsWayland({dynamic hint}) {
     return false;
   }

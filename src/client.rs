@@ -3012,9 +3012,16 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
-        self.peer_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
+        // 付费模式（宿主注入计费配置）下，客户端内的连接也强制走中继并计费；
+        // 免费模式忽略/清理历史上付费 /r 写入的 force-always-relay，保证直连可用。
+        let paid_relay =
+            crate::qianhang::broker_enabled() && conn_type == ConnType::DEFAULT_CONN;
+        self.peer_relay = (config::option2bool(
+            "force-always-relay",
+            &self.get_option("force-always-relay"),
+        ) || force_relay
+            || paid_relay)
+            && !crate::qianhang::block_relay_without_billing();
         self.policy_relay = self.peer_relay || Config::is_proxy();
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
@@ -3738,7 +3745,9 @@ impl LoginConfigHandler {
         }
         // peer_relay only — see `initialize`: neither the proxy nor the WebSocket transport is a
         // fact about this peer, and writing one here makes it permanent.
-        if self.peer_relay {
+        // 付费模式的 /r 是本次计费选择，不能写成该 peer 的永久属性；
+        // 免费模式已忽略此选项，不必再写入。
+        if self.peer_relay && !crate::qianhang::broker_enabled() {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
