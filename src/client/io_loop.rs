@@ -195,17 +195,33 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
         let qh_required = conn_type == ConnType::DEFAULT_CONN && crate::qianhang::broker_enabled();
+        let mut qh_prepare_err: Option<String> = None;
         let mut qh_relay = if qh_required {
             match crate::qianhang::RelaySession::prepare(&self.handler.get_id()).await {
                 Ok(session) => session,
                 Err(err) => {
                     log::warn!("qhd remote prepare failed: {}", err);
+                    qh_prepare_err = Some(err.to_string());
                     None
                 }
             }
         } else {
             None
         };
+        if qh_required && qh_relay.is_none() {
+            // 付费模式客户端内强制中继：计费会话没准备好就不再发起连接，直接给出真实原因。
+            let raw = qh_prepare_err
+                .clone()
+                .unwrap_or_else(|| "中继计费准备失败".to_owned());
+            self.handler.msgbox(
+                "error",
+                "Connection Error",
+                &crate::qianhang::relay_error_hint(&raw),
+                "",
+            );
+            self.handle_disconnected(round);
+            return;
+        }
 
         match Client::start(
             &self.handler.get_id(),
@@ -235,9 +251,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Err(error) => {
                         if let Some(session) = qh_relay.take() {
-                            tokio::spawn(async move {
-                                let _ = session.cancel().await;
-                            });
+                            let _ = session.cancel().await;
                         }
                         self.handler.on_error(&error.to_string());
                         self.handle_disconnected(round);
@@ -263,9 +277,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                     }
                     if let Some(session) = qh_relay.take() {
-                        tokio::spawn(async move {
-                            let _ = session.cancel().await;
-                        });
+                        let _ = session.cancel().await;
                     }
                     self.handle_disconnected(round);
                     return;
@@ -273,7 +285,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler.update_direct(Some(direct));
                 if let Some(mut session) = qh_relay.take() {
                     if direct {
-                        // 直连免费：释放预授权，不阻塞连接。
+                        // 直连免费：释放预授权，不阻塞连接（失败会落盘排队重试）。
                         tokio::spawn(async move {
                             if let Err(err) = session.cancel().await {
                                 log::warn!("qhd remote cancel failed: {}", err);
@@ -287,25 +299,34 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             Err(err) => {
                                 log::warn!("qhd remote activate failed: {}", err);
-                                let _ = session.cancel().await;
-                                self.handler.msgbox(
-                                    "error",
-                                    "Connection Error",
-                                    "中继计费不可用，请检查余额或客户端配置",
-                                    "",
-                                );
-                                self.send_close_reason(&mut peer, "").await;
-                                self.handle_disconnected(round);
-                                return;
+                                // 响应丢失/超时时服务端可能已激活：查一次状态确认，active 则继续会话。
+                                if matches!(session.status_active().await, Ok(true)) {
+                                    session.mark_started();
+                                    qh_relay = Some(session);
+                                } else {
+                                    let _ = session.cancel().await;
+                                    self.handler.msgbox(
+                                        "error",
+                                        "Connection Error",
+                                        &crate::qianhang::relay_error_hint(&err.to_string()),
+                                        "",
+                                    );
+                                    self.send_close_reason(&mut peer, "").await;
+                                    self.handle_disconnected(round);
+                                    return;
+                                }
                             }
                         }
                     }
                 } else if qh_required && !direct {
-                    // 已配置计费但 prepare 失败：不允许“免费中继”。
+                    // 兜底：计费会话丢失但走了中继，不允许“免费中继”。
+                    let raw = qh_prepare_err
+                        .clone()
+                        .unwrap_or_else(|| "中继计费会话缺失".to_owned());
                     self.handler.msgbox(
                         "error",
                         "Connection Error",
-                        "中继计费不可用，请检查余额或客户端配置",
+                        &crate::qianhang::relay_error_hint(&raw),
                         "",
                     );
                     self.send_close_reason(&mut peer, "").await;
@@ -520,19 +541,16 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             Err(err) => {
                 if let Some(session) = qh_relay.take() {
-                    tokio::spawn(async move {
-                        let _ = session.cancel().await;
-                    });
+                    let _ = session.cancel().await;
                 }
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
         if let Some(session) = qh_relay.take() {
-            tokio::spawn(async move {
-                if let Err(err) = session.stop().await {
-                    log::warn!("qhd remote stop failed: {}", err);
-                }
-            });
+            // 等待 stop 发出（失败会落盘排队重试），避免线程退出时把结算丢在半路。
+            if let Err(err) = session.stop().await {
+                log::warn!("qhd remote stop failed: {}", err);
+            }
         }
         self.handle_disconnected(round);
         #[cfg(target_os = "android")]

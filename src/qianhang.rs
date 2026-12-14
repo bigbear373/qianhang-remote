@@ -19,12 +19,16 @@ use std::time::{Duration, Instant};
 use hbb_common::anyhow::{anyhow, bail, Result};
 use hbb_common::config;
 use hbb_common::log;
+use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const OPTION_API: &str = "qhd-remote-api";
 const OPTION_PRODUCT: &str = "qhd-remote-product";
 const OPTION_KEY: &str = "qhd-remote-key";
 const OPTION_MAX_MINUTES: &str = "qhd-remote-max-minutes";
+
+/// 计费接口（MCP）单次请求超时；重连/切换网络时偏紧的 8 秒容易误判失败。
+const MCP_TIMEOUT: Duration = Duration::from_secs(12);
 
 const DEFAULT_API: &str = match option_env!("QHD_API_SERVER") {
     Some(v) => v,
@@ -272,6 +276,180 @@ pub fn no_relay_hint(reason: &str) -> String {
     )
 }
 
+/// 把中继计费接口（prepare/activate）的原始错误转成用户可读提示，保留后端真实原因。
+/// 原先把所有失败都显示成「请检查余额或客户端配置」，无法区分并发上限、余额、服务异常。
+pub fn relay_error_hint(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("余额不足") {
+        return format!("中继计费余额不足（{raw}），请充值后重试");
+    }
+    if raw.contains("同时最多") {
+        return format!("{raw}，请稍后重试或在千行远程应用结束其他会话");
+    }
+    if raw.contains("会话已结束") || raw.contains("未找到") || lower.contains(" 404") {
+        return "会话已失效，请重新连接".to_owned();
+    }
+    if raw.contains("未上架") || raw.contains("档位") || raw.contains("未配置中继节点") {
+        return format!("中继档位配置异常：{raw}，请返回千行远程应用重新选择档位");
+    }
+    if lower.contains("401")
+        || lower.contains("403")
+        || raw.contains("授权")
+        || raw.contains("密钥")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return "计费授权已失效，请返回千行远程应用重新选择档位后打开客户端".to_owned();
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("error sending request")
+        || lower.contains("服务异常")
+        || lower.contains("internal error")
+    {
+        return "中继计费服务暂时不可用，请稍后重试".to_owned();
+    }
+    format!("中继计费失败：{raw}")
+}
+
+/// 待补发的计费收尾请求（cancel/stop）。发送失败时落盘，下次 prepare 前重试。
+#[derive(Serialize, Deserialize, Clone)]
+struct PendingRelayOp {
+    action: String, // cancel | stop
+    session_id: String,
+    #[serde(default)]
+    duration_seconds: u64,
+    #[serde(default)]
+    attempts: u32,
+}
+
+/// 同一条收尾请求最多重发次数；超过后放弃，避免永久失败的条目每次连接都重试。
+const MAX_PENDING_ATTEMPTS: u32 = 5;
+
+static PENDING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pending_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("QHD_REMOTE_PENDING_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    config::Config::path("qhd-remote-pending.json")
+}
+
+fn load_pending() -> Vec<PendingRelayOp> {
+    std::fs::read_to_string(pending_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<PendingRelayOp>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_pending(ops: &[PendingRelayOp]) {
+    let path = pending_path();
+    if ops.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(data) = serde_json::to_vec(ops) {
+        if std::fs::write(&tmp, data).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn enqueue_pending(action: &str, session_id: &str, duration_seconds: u64) {
+    let _g = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = load_pending();
+    if ops
+        .iter()
+        .any(|o| o.action == action && o.session_id == session_id)
+    {
+        return;
+    }
+    ops.push(PendingRelayOp {
+        action: action.to_owned(),
+        session_id: session_id.to_owned(),
+        duration_seconds,
+        attempts: 0,
+    });
+    save_pending(&ops);
+}
+
+fn bump_pending_attempts(action: &str, session_id: &str) -> u32 {
+    let _g = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = load_pending();
+    let mut attempts = 0;
+    for o in ops.iter_mut() {
+        if o.action == action && o.session_id == session_id {
+            o.attempts = o.attempts.saturating_add(1);
+            attempts = o.attempts;
+        }
+    }
+    save_pending(&ops);
+    attempts
+}
+
+fn remove_pending(action: &str, session_id: &str) {
+    let _g = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ops = load_pending();
+    let before = ops.len();
+    ops.retain(|o| !(o.action == action && o.session_id == session_id));
+    if ops.len() != before {
+        save_pending(&ops);
+    }
+}
+
+/// 发送失败是否属于「会话已到终态/不存在」，无需再重试。
+fn is_terminal_relay_error(msg: &str) -> bool {
+    msg.contains("会话已结束") || msg.contains("不能按直连取消") || msg.contains("未找到")
+}
+
+/// 重发上一轮未送达的 cancel/stop；成功的条目移出队列，失败的计数留待下次。
+async fn flush_pending(cfg: &BrokerConfig) {
+    let ops = {
+        let _g = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_pending()
+    };
+    for op in ops {
+        let (tool, args) = match op.action.as_str() {
+            "cancel" => ("relay.cancel", json!({ "session_id": &op.session_id })),
+            "stop" => (
+                "relay.stop",
+                json!({ "session_id": &op.session_id, "duration_seconds": op.duration_seconds }),
+            ),
+            _ => continue,
+        };
+        match mcp_call(cfg, tool, args).await {
+            Ok(_) => remove_pending(&op.action, &op.session_id),
+            Err(err) => {
+                let msg = err.to_string();
+                if is_terminal_relay_error(&msg) {
+                    remove_pending(&op.action, &op.session_id);
+                    continue;
+                }
+                let attempts = bump_pending_attempts(&op.action, &op.session_id);
+                if attempts >= MAX_PENDING_ATTEMPTS {
+                    log::warn!(
+                        "qhd remote pending {} {} 重试 {} 次仍失败，放弃：{}",
+                        tool,
+                        op.session_id,
+                        attempts,
+                        msg
+                    );
+                    remove_pending(&op.action, &op.session_id);
+                } else {
+                    log::warn!("qhd remote pending {} retry failed: {}", tool, msg);
+                }
+            }
+        }
+    }
+}
+
 /// 一次中继会话。prepare 成功后持有；直连成功 cancel，中继成功 activate 后计时。
 #[derive(Clone)]
 pub struct RelaySession {
@@ -286,6 +464,8 @@ impl RelaySession {
         let Some(cfg) = broker_config() else {
             return Ok(None);
         };
+        // 重连前先冲刷上一轮未送达的 cancel/stop，避免新旧会话同时占名额或重复冻结。
+        flush_pending(&cfg).await;
         let mut args = json!({ "peer_id": peer_id, "max_minutes": cfg.max_minutes });
         if !cfg.app_id.is_empty() {
             if let Some(obj) = args.as_object_mut() {
@@ -330,19 +510,40 @@ impl RelaySession {
         .map(|_| ())
     }
 
+    /// 会话当前是否已处于 active：activate 响应丢失时用它确认，避免误取消已计费的会话。
+    pub async fn status_active(&self) -> Result<bool> {
+        let out = mcp_call(
+            &self.cfg,
+            "relay.status",
+            json!({ "session_id": self.session_id }),
+        )
+        .await?;
+        Ok(out.get("status").and_then(Value::as_str) == Some("active"))
+    }
+
     pub async fn cancel(self) -> Result<()> {
-        mcp_call(
+        let res = mcp_call(
             &self.cfg,
             "relay.cancel",
             json!({ "session_id": self.session_id }),
         )
-        .await
-        .map(|_| ())
+        .await;
+        match res {
+            Ok(_) => {
+                remove_pending("cancel", &self.session_id);
+                Ok(())
+            }
+            Err(err) => {
+                // 释放预授权失败：落盘排队，下次连接前重试，避免 hold 白占 30 分钟。
+                enqueue_pending("cancel", &self.session_id, 0);
+                Err(err)
+            }
+        }
     }
 
     pub async fn stop(self) -> Result<()> {
         let duration_seconds = self.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        mcp_call(
+        let res = mcp_call(
             &self.cfg,
             "relay.stop",
             json!({
@@ -350,8 +551,18 @@ impl RelaySession {
                 "duration_seconds": duration_seconds,
             }),
         )
-        .await
-        .map(|_| ())
+        .await;
+        match res {
+            Ok(_) => {
+                remove_pending("stop", &self.session_id);
+                Ok(())
+            }
+            Err(err) => {
+                // 结算失败：落盘排队重试（stop 按 usage_id 幂等），避免会话挂到失联 Sweep。
+                enqueue_pending("stop", &self.session_id, duration_seconds);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -368,7 +579,7 @@ async fn mcp_call(cfg: &BrokerConfig, name: &str, arguments: Value) -> Result<Va
         "params": { "name": name, "arguments": arguments }
     });
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(MCP_TIMEOUT)
         .build()?;
     let resp = client
         .post(&url)
@@ -405,4 +616,400 @@ async fn mcp_call(cfg: &BrokerConfig, name: &str, arguments: Value) -> Result<Va
         }
     }
     Ok(result.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // 环境变量是进程级的：所有涉及 QHD_REMOTE_* 的测试串行执行。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct EnvGuard {
+        keys: Vec<&'static str>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let mut keys = Vec::new();
+            for (k, v) in pairs {
+                std::env::set_var(k, v);
+                keys.push(*k);
+            }
+            Self { keys }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for k in &self.keys {
+                std::env::remove_var(k);
+            }
+        }
+    }
+
+    struct MockReply {
+        body: &'static str,
+        delay_ms: u64,
+    }
+
+    fn find_headers_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = find_headers_end(&data) {
+                let head = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                let cl = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + cl {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    /// 按顺序对每个 TCP 连接回一条固定 JSON；记录收到的原始请求。
+    fn spawn_mock(
+        replies: Vec<MockReply>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_in = captured.clone();
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let req = read_http_request(&mut stream);
+                captured_in.lock().unwrap().push(req);
+                if reply.delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(reply.delay_ms));
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.body.len(),
+                    reply.body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    static PENDING_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn broker_env(url: &str) -> EnvGuard {
+        let pending = std::env::temp_dir().join(format!(
+            "qhd-pending-{}-{}.json",
+            std::process::id(),
+            PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_file(&pending);
+        let pending = pending.to_string_lossy().into_owned();
+        EnvGuard::set(&[
+            ("QHD_REMOTE_API", url),
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MAX_MINUTES", "60"),
+            ("QHD_REMOTE_PENDING_FILE", &pending),
+        ])
+    }
+
+    const OK_PREPARE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","token":"tok","relay_addr":"relay.test:21117","max_minutes":60}}}"#;
+    const OK_ACTIVATE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","status":"active"}}}"#;
+    const OK_STOP: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","status":"ended"}}}"#;
+    const OK_CANCEL: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"ok":true}}}"#;
+
+    #[tokio::test]
+    async fn prepare_reads_structured_content_and_sends_expected_request() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![MockReply {
+            body: OK_PREPARE,
+            delay_ms: 0,
+        }]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare 不应报错")
+            .expect("应返回会话");
+        assert_eq!(session.session_id, "rs_test");
+        let req = captured.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /v1/mcp/pa_test "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer qhdok_1.secret"),
+            "应携带完整 qhdok_ 密钥：{req}"
+        );
+        assert!(req.contains(r#""name":"relay.prepare""#), "{req}");
+        assert!(req.contains(r#""peer_id":"peer-1""#), "{req}");
+        assert!(req.contains(r#""max_minutes":60"#), "{req}");
+        handle.join().unwrap();
+    }
+
+    // 409 并发上限：后端错误 message 必须原样透出（不能只当成“计费不可用”）。
+    #[tokio::test]
+    async fn prepare_error_exposes_server_message() {
+        let _guard = lock_env();
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"同时最多 2 个远程会话","data":{"code":40901,"http_status":409}}}"#;
+        let (url, _captured, handle) = spawn_mock(vec![MockReply {
+            body,
+            delay_ms: 0,
+        }]);
+        let _env = broker_env(&url);
+        let err = RelaySession::prepare("peer-1")
+            .await
+            .err()
+            .expect("409 应失败");
+        let msg = err.to_string();
+        assert!(msg.contains("relay.prepare 失败"), "{msg}");
+        assert!(msg.contains("同时最多 2 个远程会话"), "{msg}");
+        handle.join().unwrap();
+    }
+
+    // 402 余额不足：activate 失败时透出真实余额文案。
+    #[tokio::test]
+    async fn activate_insufficient_funds_exposes_message() {
+        let _guard = lock_env();
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"可用余额不足：需要 14400000µ¥，可用 1000000µ¥","data":{"code":40201,"required":14400000,"available":1000000}}}"#;
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare 应成功")
+            .expect("应返回会话");
+        let err = session.activate().await.err().expect("activate 应失败");
+        let msg = err.to_string();
+        assert!(msg.contains("relay.activate 失败"), "{msg}");
+        assert!(msg.contains("可用余额不足"), "{msg}");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(reqs[1].contains(r#""session_id":"rs_test""#), "{}", reqs[1]);
+        handle.join().unwrap();
+    }
+
+    // 正常生命周期：prepare → activate → stop 三次调用与参数。
+    #[tokio::test]
+    async fn prepare_activate_stop_sends_expected_calls() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_ACTIVATE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_STOP,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let mut session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare")
+            .expect("session");
+        session.activate().await.expect("activate");
+        session.mark_started();
+        session.stop().await.expect("stop");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(reqs[2].contains(r#""name":"relay.stop""#), "{}", reqs[2]);
+        assert!(reqs[2].contains(r#""session_id":"rs_test""#), "{}", reqs[2]);
+        assert!(reqs[2].contains(r#""duration_seconds":"#), "{}", reqs[2]);
+        handle.join().unwrap();
+    }
+
+    // 直连成功走 cancel：参数携带 session_id。
+    #[tokio::test]
+    async fn cancel_sends_expected_call() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_CANCEL,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare")
+            .expect("session");
+        session.cancel().await.expect("cancel");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains(r#""name":"relay.cancel""#), "{}", reqs[1]);
+        assert!(reqs[1].contains(r#""session_id":"rs_test""#), "{}", reqs[1]);
+        handle.join().unwrap();
+    }
+
+    // mcp_call 12 秒超时：服务端不响应时应返回错误（不能无限挂住）。
+    #[tokio::test]
+    async fn prepare_times_out_after_twelve_seconds() {
+        let _guard = lock_env();
+        let (url, _captured, _handle) = spawn_mock(vec![MockReply {
+            body: OK_PREPARE,
+            delay_ms: 13_000,
+        }]);
+        let _env = broker_env(&url);
+        let start = Instant::now();
+        let err = RelaySession::prepare("peer-1")
+            .await
+            .err()
+            .expect("超时应返回错误");
+        assert!(
+            start.elapsed() >= Duration::from_secs(11),
+            "应在约 12 秒超时，实际 {:?}",
+            start.elapsed()
+        );
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn relay_error_hint_classifies_failures() {
+        assert!(relay_error_hint("relay.prepare 失败：同时最多 2 个远程会话")
+            .contains("同时最多 2 个远程会话"));
+        let balance =
+            relay_error_hint("relay.prepare 失败：可用余额不足：需要 14400000µ¥，可用 1000000µ¥");
+        assert!(balance.contains("余额不足"), "{balance}");
+        assert_eq!(
+            relay_error_hint("relay.activate 失败：会话已结束，不能激活"),
+            "会话已失效，请重新连接"
+        );
+        assert!(relay_error_hint(
+            "error sending request for url (http://x): operation timed out"
+        )
+        .contains("暂时不可用"));
+        assert!(relay_error_hint("relay.prepare 失败：远程中继服务异常，请稍后重试")
+            .contains("暂时不可用"));
+        assert!(relay_error_hint("MCP 响应不是 JSON（401 Unauthorized）：x").contains("授权"));
+        assert!(relay_error_hint("relay.stop 失败：别的问题").contains("别的问题"));
+    }
+
+    // cancel 发送失败会落盘排队；下一次 prepare 前先重发 cancel，成功后清空队列。
+    #[tokio::test]
+    async fn cancel_failure_enqueues_and_next_prepare_flushes() {
+        let _guard = lock_env();
+        let err_body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"远程中继服务异常，请稍后重试"}}"#;
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: err_body,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_CANCEL,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare")
+            .expect("session");
+        let err = session.cancel().await.err().expect("cancel 应失败");
+        assert!(err.to_string().contains("Internal error"), "{err}");
+        let file = pending_path();
+        let raw = std::fs::read_to_string(&file).expect("应写入 pending 文件");
+        assert!(raw.contains("\"cancel\"") && raw.contains("rs_test"), "{raw}");
+
+        let next = RelaySession::prepare("peer-2")
+            .await
+            .expect("第二次 prepare")
+            .expect("session");
+        assert_eq!(next.session_id, "rs_test");
+        assert!(!file.exists(), "flush 成功后应删除 pending 文件");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[2].contains(r#""name":"relay.cancel""#), "{}", reqs[2]);
+        assert!(reqs[2].contains(r#""session_id":"rs_test""#), "{}", reqs[2]);
+        assert!(reqs[3].contains(r#""name":"relay.prepare""#), "{}", reqs[3]);
+        handle.join().unwrap();
+    }
+
+    // 应用页选择免费时，即使进程环境变量仍带计费配置也按免费处理；每次调用重新读文件。
+    #[test]
+    fn host_mode_free_overrides_broker_env() {
+        let _guard = lock_env();
+        let dir = std::env::temp_dir().join(format!("qhd-mode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode_file = dir.join("remote-mode.json");
+        std::fs::write(&mode_file, r#"{"mode":"free","max_minutes":60}"#).unwrap();
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MODE_FILE", mode_file.to_str().unwrap()),
+        ]);
+        assert_eq!(host_mode().as_deref(), Some("free"));
+        assert!(!broker_enabled());
+        assert!(block_relay_without_billing());
+
+        // 应用页切回付费后，同进程下一次调用立即生效。
+        std::fs::write(&mode_file, r#"{"mode":"paid"}"#).unwrap();
+        assert_eq!(host_mode().as_deref(), Some("paid"));
+        assert!(broker_enabled());
+        assert!(!block_relay_without_billing());
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_mode_missing_returns_none() {
+        let _guard = lock_env();
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+        ]);
+        assert_eq!(host_mode(), None);
+        assert!(broker_enabled());
+    }
 }
