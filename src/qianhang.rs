@@ -226,8 +226,37 @@ fn broker_config() -> Option<BrokerConfig> {
     })
 }
 
+/// 宿主应用页保存的模式文件（应用根 `remote-mode.json`）。
+/// 桌面宿主注入 `QHD_REMOTE_MODE_FILE`；未注入时按客户端安装位置推断（`<应用根>/client/`）。
+fn host_mode_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("QHD_REMOTE_MODE_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("remote-mode.json"))
+}
+
+/// 应用页当前选择的模式；文件不存在或内容无效时返回 None（按宿主注入的配置判断）。
+pub fn host_mode() -> Option<String> {
+    let raw = std::fs::read_to_string(host_mode_path()?).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let mode = v.get("mode")?.as_str()?.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "paid" => Some("paid".to_owned()),
+        "free" => Some("free".to_owned()),
+        _ => None,
+    }
+}
+
 /// 是否配置了中继计费；未配置时保持现有直连/中继行为（开发/自建场景）。
+/// 每次连接都重新读应用页模式：选择免费时，即使进程还带着旧的中继计费环境变量也按免费处理。
 pub fn broker_enabled() -> bool {
+    if host_mode().as_deref() == Some("free") {
+        return false;
+    }
     broker_config().is_some()
 }
 

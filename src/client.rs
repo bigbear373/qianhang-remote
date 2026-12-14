@@ -5061,7 +5061,11 @@ pub trait Interface: Send + Clone + 'static + Sized {
         }
 
         // relay-hint
-        if cfg!(feature = "flutter") && relay_hint {
+        // 免费模式禁止中继，「通过中继重连」按钮点了也只会再次失败，按普通错误展示。
+        if cfg!(feature = "flutter")
+            && relay_hint
+            && !crate::qianhang::block_relay_without_billing()
+        {
             self.msgbox(relay_hint_type, title, &text, "");
         } else {
             self.msgbox("error", title, &text, "");

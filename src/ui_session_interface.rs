@@ -1326,8 +1326,15 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
-        // override only if true
-        if true == force_relay {
+        if crate::qianhang::block_relay_without_billing() {
+            // 免费模式不允许中继：每次重连都按应用页当前模式回落为直连，
+            // 包括会话上残留的「通过中继重连」或旧的 force-always-relay 状态。
+            let mut lc = self.lc.write().unwrap();
+            lc.force_relay = false;
+            lc.policy_relay = false;
+            lc.peer_relay = false;
+        } else if force_relay {
+            // override only if true
             let mut lc = self.lc.write().unwrap();
             lc.force_relay = true;
             // An explicit retry-via-relay is a decision about this peer, not transport
