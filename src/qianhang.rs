@@ -406,3 +406,320 @@ async fn mcp_call(cfg: &BrokerConfig, name: &str, arguments: Value) -> Result<Va
     }
     Ok(result.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // 环境变量是进程级的：所有涉及 QHD_REMOTE_* 的测试串行执行。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_env() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct EnvGuard {
+        keys: Vec<&'static str>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let mut keys = Vec::new();
+            for (k, v) in pairs {
+                std::env::set_var(k, v);
+                keys.push(*k);
+            }
+            Self { keys }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for k in &self.keys {
+                std::env::remove_var(k);
+            }
+        }
+    }
+
+    struct MockReply {
+        body: &'static str,
+        delay_ms: u64,
+    }
+
+    fn find_headers_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = find_headers_end(&data) {
+                let head = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                let cl = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + cl {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    /// 按顺序对每个 TCP 连接回一条固定 JSON；记录收到的原始请求。
+    fn spawn_mock(
+        replies: Vec<MockReply>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_in = captured.clone();
+        let handle = thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let req = read_http_request(&mut stream);
+                captured_in.lock().unwrap().push(req);
+                if reply.delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(reply.delay_ms));
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.body.len(),
+                    reply.body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    fn broker_env(url: &str) -> EnvGuard {
+        EnvGuard::set(&[
+            ("QHD_REMOTE_API", url),
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MAX_MINUTES", "60"),
+        ])
+    }
+
+    const OK_PREPARE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","token":"tok","relay_addr":"relay.test:21117","max_minutes":60}}}"#;
+    const OK_ACTIVATE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","status":"active"}}}"#;
+    const OK_STOP: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"session_id":"rs_test","status":"ended"}}}"#;
+    const OK_CANCEL: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}],"isError":false,"structuredContent":{"ok":true}}}"#;
+
+    #[tokio::test]
+    async fn prepare_reads_structured_content_and_sends_expected_request() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![MockReply {
+            body: OK_PREPARE,
+            delay_ms: 0,
+        }]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare 不应报错")
+            .expect("应返回会话");
+        assert_eq!(session.session_id, "rs_test");
+        let req = captured.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /v1/mcp/pa_test "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer qhdok_1.secret"),
+            "应携带完整 qhdok_ 密钥：{req}"
+        );
+        assert!(req.contains(r#""name":"relay.prepare""#), "{req}");
+        assert!(req.contains(r#""peer_id":"peer-1""#), "{req}");
+        assert!(req.contains(r#""max_minutes":60"#), "{req}");
+        handle.join().unwrap();
+    }
+
+    // 409 并发上限：后端错误 message 必须原样透出（不能只当成“计费不可用”）。
+    #[tokio::test]
+    async fn prepare_error_exposes_server_message() {
+        let _guard = lock_env();
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"同时最多 2 个远程会话","data":{"code":40901,"http_status":409}}}"#;
+        let (url, _captured, handle) = spawn_mock(vec![MockReply {
+            body,
+            delay_ms: 0,
+        }]);
+        let _env = broker_env(&url);
+        let err = RelaySession::prepare("peer-1")
+            .await
+            .err()
+            .expect("409 应失败");
+        let msg = err.to_string();
+        assert!(msg.contains("relay.prepare 失败"), "{msg}");
+        assert!(msg.contains("同时最多 2 个远程会话"), "{msg}");
+        handle.join().unwrap();
+    }
+
+    // 402 余额不足：activate 失败时透出真实余额文案。
+    #[tokio::test]
+    async fn activate_insufficient_funds_exposes_message() {
+        let _guard = lock_env();
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"可用余额不足：需要 14400000µ¥，可用 1000000µ¥","data":{"code":40201,"required":14400000,"available":1000000}}}"#;
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare 应成功")
+            .expect("应返回会话");
+        let err = session.activate().await.err().expect("activate 应失败");
+        let msg = err.to_string();
+        assert!(msg.contains("relay.activate 失败"), "{msg}");
+        assert!(msg.contains("可用余额不足"), "{msg}");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(reqs[1].contains(r#""session_id":"rs_test""#), "{}", reqs[1]);
+        handle.join().unwrap();
+    }
+
+    // 正常生命周期：prepare → activate → stop 三次调用与参数。
+    #[tokio::test]
+    async fn prepare_activate_stop_sends_expected_calls() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_ACTIVATE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_STOP,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let mut session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare")
+            .expect("session");
+        session.activate().await.expect("activate");
+        session.mark_started();
+        session.stop().await.expect("stop");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(reqs[2].contains(r#""name":"relay.stop""#), "{}", reqs[2]);
+        assert!(reqs[2].contains(r#""session_id":"rs_test""#), "{}", reqs[2]);
+        assert!(reqs[2].contains(r#""duration_seconds":"#), "{}", reqs[2]);
+        handle.join().unwrap();
+    }
+
+    // 直连成功走 cancel：参数携带 session_id。
+    #[tokio::test]
+    async fn cancel_sends_expected_call() {
+        let _guard = lock_env();
+        let (url, captured, handle) = spawn_mock(vec![
+            MockReply {
+                body: OK_PREPARE,
+                delay_ms: 0,
+            },
+            MockReply {
+                body: OK_CANCEL,
+                delay_ms: 0,
+            },
+        ]);
+        let _env = broker_env(&url);
+        let session = RelaySession::prepare("peer-1")
+            .await
+            .expect("prepare")
+            .expect("session");
+        session.cancel().await.expect("cancel");
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains(r#""name":"relay.cancel""#), "{}", reqs[1]);
+        assert!(reqs[1].contains(r#""session_id":"rs_test""#), "{}", reqs[1]);
+        handle.join().unwrap();
+    }
+
+    // mcp_call 8 秒超时：服务端不响应时应返回错误（不能无限挂住）。
+    #[tokio::test]
+    async fn prepare_times_out_after_eight_seconds() {
+        let _guard = lock_env();
+        let (url, _captured, _handle) = spawn_mock(vec![MockReply {
+            body: OK_PREPARE,
+            delay_ms: 9_000,
+        }]);
+        let _env = broker_env(&url);
+        let start = Instant::now();
+        let err = RelaySession::prepare("peer-1")
+            .await
+            .err()
+            .expect("超时应返回错误");
+        assert!(
+            start.elapsed() >= Duration::from_secs(7),
+            "应在约 8 秒超时，实际 {:?}",
+            start.elapsed()
+        );
+        assert!(!err.to_string().is_empty());
+    }
+
+    // 应用页选择免费时，即使进程环境变量仍带计费配置也按免费处理；每次调用重新读文件。
+    #[test]
+    fn host_mode_free_overrides_broker_env() {
+        let _guard = lock_env();
+        let dir = std::env::temp_dir().join(format!("qhd-mode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode_file = dir.join("remote-mode.json");
+        std::fs::write(&mode_file, r#"{"mode":"free","max_minutes":60}"#).unwrap();
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MODE_FILE", mode_file.to_str().unwrap()),
+        ]);
+        assert_eq!(host_mode().as_deref(), Some("free"));
+        assert!(!broker_enabled());
+        assert!(block_relay_without_billing());
+
+        // 应用页切回付费后，同进程下一次调用立即生效。
+        std::fs::write(&mode_file, r#"{"mode":"paid"}"#).unwrap();
+        assert_eq!(host_mode().as_deref(), Some("paid"));
+        assert!(broker_enabled());
+        assert!(!block_relay_without_billing());
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_mode_missing_returns_none() {
+        let _guard = lock_env();
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_PRODUCT", "pa_test"),
+            ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
+            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+        ]);
+        assert_eq!(host_mode(), None);
+        assert!(broker_enabled());
+    }
+}
