@@ -833,9 +833,10 @@ def build_flutter_dmg(version, features):
     cross_target = os.environ.get('QHD_MACOS_TARGET', '').strip()
     if not skip_cargo:
         if cross_target:
-            min_ver = os.environ.get('MACOSX_DEPLOYMENT_TARGET', '12.3')
+            env_key = 'MACOSX_DEPLOYMENT_TARGET'
+            min_ver = os.environ.get(env_key, '12.3')
             system2(
-                f'MACOSX_DEPLOYMENT_TARGET={min_ver} cargo build --locked --features {features} --release --target {cross_target}')
+                f'{env_key}={min_ver} cargo build --locked --features {features} --release --target {cross_target}')
             os.makedirs('target/release', exist_ok=True)
             system2(
                 f'cp -f target/{cross_target}/release/liblibrustdesk.dylib target/release/liblibrustdesk.dylib')

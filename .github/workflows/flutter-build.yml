@@ -1210,7 +1210,7 @@ jobs:
       - name: Build rustdesk
         env:
           QHD_MACOS_TARGET: ${{ matrix.job.arch == 'aarch64' && 'aarch64-apple-darwin' || '' }}
-          QHD_MACOS_ARCH: ${{ matrix.job.arch }}
+          QHD_MACOS_ARCH: ${{ matrix.job.arch == 'aarch64' && 'arm64' || matrix.job.arch }}
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
