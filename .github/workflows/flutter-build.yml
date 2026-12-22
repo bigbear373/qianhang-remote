@@ -1008,7 +1008,7 @@ jobs:
             }
           - {
               target: aarch64-apple-darwin,
-              os: macos-26,
+              os: macos-26-intel,
               # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
               extra-build-args: "--screencapturekit",
               extra-cargo-features: ",screencapturekit",
@@ -1067,7 +1067,7 @@ jobs:
 
       - name: Install build runtime
         run: |
-          if [ "${{ matrix.job.arch }}" = "x86_64" ]; then
+          if [ "${{ runner.arch }}" = "X64" ]; then
             # Intel runner 的 Homebrew 已停止提供 bottle，llvm 会从源码编译数小时；libclang/clang 改用 Xcode 自带的
             brew install create-dmg
             xcode_lib="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
@@ -1177,6 +1177,8 @@ jobs:
         run: |
           if ! $VCPKG_ROOT/vcpkg \
             install \
+            --triplet ${{ matrix.job.vcpkg-triplet }} \
+            --host-triplet ${{ matrix.job.arch == 'aarch64' && 'x64-osx' || matrix.job.vcpkg-triplet }} \
             --x-install-root="$VCPKG_ROOT/installed"; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
@@ -1206,6 +1208,9 @@ jobs:
           rustc -V
 
       - name: Build rustdesk
+        env:
+          QHD_MACOS_TARGET: ${{ matrix.job.arch == 'aarch64' && 'aarch64-apple-darwin' || '' }}
+          QHD_MACOS_ARCH: ${{ matrix.job.arch }}
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
