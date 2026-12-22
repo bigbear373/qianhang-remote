@@ -1190,6 +1190,11 @@ jobs:
             exit 1
           fi
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+          # 释放磁盘：交叉编译 arm64 时不需要 x64-osx 产物，buildtrees/packages 也已无用
+          rm -rf "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages" "$VCPKG_ROOT/downloads"
+          if [ "${{ matrix.job.arch }}" = "aarch64" ]; then
+            rm -rf "$VCPKG_ROOT/installed/x64-osx"
+          fi
 
       - name: Save vcpkg binary cache
         if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
@@ -1211,6 +1216,8 @@ jobs:
         env:
           QHD_MACOS_TARGET: ${{ matrix.job.arch == 'aarch64' && 'aarch64-apple-darwin' || '' }}
           QHD_MACOS_ARCH: ${{ matrix.job.arch == 'aarch64' && 'arm64' || matrix.job.arch }}
+          # arm64 交叉编译降低并发，避免 macOS Intel runner 内存耗尽掉线
+          CARGO_BUILD_JOBS: ${{ matrix.job.arch == 'aarch64' && '2' || '4' }}
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
