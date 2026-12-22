@@ -1850,6 +1850,55 @@ pub fn main_get_fingerprint() -> String {
     get_fingerprint()
 }
 
+pub fn qh_remote_status() -> SyncReturn<String> {
+    SyncReturn(crate::qianhang::remote_status())
+}
+
+pub fn qh_remote_send_sms(phone: String) -> String {
+    crate::qianhang::remote_send_sms(&phone)
+}
+
+pub fn qh_remote_login_sms(phone: String, code: String) -> String {
+    crate::qianhang::remote_login_sms(&phone, &code)
+}
+
+pub fn qh_remote_login_password(
+    account: String,
+    password: String,
+    captcha_id: String,
+    captcha_code: String,
+) -> String {
+    crate::qianhang::remote_login_password(&account, &password, &captcha_id, &captcha_code)
+}
+
+pub fn qh_remote_captcha() -> String {
+    crate::qianhang::remote_captcha()
+}
+
+pub fn qh_remote_logout() -> String {
+    crate::qianhang::remote_logout()
+}
+
+pub fn qh_remote_tiers() -> String {
+    crate::qianhang::remote_tiers()
+}
+
+pub fn qh_remote_set_mode(
+    mode: String,
+    product_id: i64,
+    product_public_id: String,
+    tier_name: String,
+    max_minutes: i64,
+) -> String {
+    crate::qianhang::remote_set_mode(
+        &mode,
+        product_id,
+        &product_public_id,
+        &tier_name,
+        max_minutes,
+    )
+}
+
 pub fn cm_get_clients_state() -> String {
     crate::ui_cm_interface::get_clients_state()
 }

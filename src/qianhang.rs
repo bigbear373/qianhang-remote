@@ -35,6 +35,17 @@ const DEFAULT_API: &str = match option_env!("QHD_API_SERVER") {
     None => "https://ai.qianhangdi.com",
 };
 
+/// 没有 exe 同目录 `qianhang.json` 的平台（macOS 应用包、Android 等）使用的平台默认服务器。
+const DEFAULT_SERVER: &str = "ai.qianhangdi.com";
+const DEFAULT_RELAY: &str = "ai.qianhangdi.com:21117";
+const DEFAULT_KEY: &str = "t2VwAXhP3hPMpCkmlugvw0LgTJr8xaJWGHbhuPA2+JM=";
+
+/// 跨平台客户端发布版本（无 `version.txt` 的平台用它上报设备版本）。
+const RELEASE_VERSION: &str = "1.1.0";
+
+#[path = "qianhang_standalone.rs"]
+mod standalone;
+
 pub const APP_NAME: &str = "千行远程";
 
 fn set_default(key: &str, value: Option<String>) {
@@ -87,12 +98,18 @@ pub fn apply_defaults() {
         .entry("disable-account".to_owned())
         .or_insert_with(|| "Y".to_owned());
     let cfg = qianhang_json();
-    let server =
-        json_str(&cfg, "server").or_else(|| option_env!("QHD_REMOTE_SERVER").map(str::to_owned));
-    let relay =
-        json_str(&cfg, "relay").or_else(|| option_env!("QHD_RELAY_SERVER").map(str::to_owned));
-    let key = json_str(&cfg, "key").or_else(|| option_env!("QHD_REMOTE_KEY").map(str::to_owned));
-    let api = json_str(&cfg, "api").or_else(|| option_env!("QHD_API_SERVER").map(str::to_owned));
+    let server = json_str(&cfg, "server")
+        .or_else(|| option_env!("QHD_REMOTE_SERVER").map(str::to_owned))
+        .or_else(|| Some(DEFAULT_SERVER.to_owned()));
+    let relay = json_str(&cfg, "relay")
+        .or_else(|| option_env!("QHD_RELAY_SERVER").map(str::to_owned))
+        .or_else(|| Some(DEFAULT_RELAY.to_owned()));
+    let key = json_str(&cfg, "key")
+        .or_else(|| option_env!("QHD_REMOTE_KEY").map(str::to_owned))
+        .or_else(|| Some(DEFAULT_KEY.to_owned()));
+    let api = json_str(&cfg, "api")
+        .or_else(|| option_env!("QHD_API_SERVER").map(str::to_owned))
+        .or_else(|| Some(DEFAULT_API.to_owned()));
     set_default("custom-rendezvous-server", server);
     set_default("relay-server", relay);
     set_default("key", key);
@@ -111,59 +128,64 @@ pub fn account_name() -> String {
     ACCOUNT_NAME.read().unwrap().clone()
 }
 
-/// 已登录桌面端启动客户端时，宿主注入 QHD_REMOTE_DEVICE_TOKEN。
+/// 已登录桌面端启动客户端时，宿主注入 QHD_REMOTE_DEVICE_TOKEN；
+/// 独立模式（macOS / Android）从本地配置读取登录后拿到的设备令牌。
 /// 后台每 60 秒上报 peer_id/名称/系统，把设备绑定到账号并刷新在线状态；
-/// 独立启动（没有令牌）时什么都不做，不影响连接。
+/// 没有令牌时跳过本轮（独立模式登录后下一轮自动生效）。
 pub fn start_device_heartbeat() {
     if DEVICE_HEARTBEAT_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let token = std::env::var("QHD_REMOTE_DEVICE_TOKEN").unwrap_or_default();
-    if token.trim().is_empty() {
-        return;
-    }
-    let api = std::env::var("QHD_REMOTE_API")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            let v = config::Config::get_option("api-server").trim().to_owned();
-            if v.is_empty() {
-                DEFAULT_API.to_owned()
-            } else {
-                v
-            }
-        });
-    let url = format!("{}/user/remote/device/register", api.trim_end_matches('/'));
-    let header = format!("Authorization: Bearer {}", token.trim());
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         loop {
-            let id = config::Config::get_id();
-            if !id.trim().is_empty() {
-                let body = json!({
-                    "peer_id": id,
-                    "name": crate::common::hostname(),
-                    "platform": std::env::consts::OS,
-                    "version": client_version(),
-                })
-                .to_string();
-                match crate::post_request_sync(url.clone(), body, &header) {
-                    Ok(text) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                            let name = v
-                                .get("data")
-                                .unwrap_or(&v)
-                                .get("account")
-                                .and_then(|a| a.get("nickname"))
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("");
-                            if !name.is_empty() {
-                                *ACCOUNT_NAME.write().unwrap() = name.to_owned();
+            let token = std::env::var("QHD_REMOTE_DEVICE_TOKEN").unwrap_or_default();
+            let token = if token.trim().is_empty() {
+                standalone::device_token()
+            } else {
+                token.trim().to_owned()
+            };
+            if !token.is_empty() {
+                let api = std::env::var("QHD_REMOTE_API")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        let v = config::Config::get_option("api-server").trim().to_owned();
+                        if v.is_empty() {
+                            DEFAULT_API.to_owned()
+                        } else {
+                            v
+                        }
+                    });
+                let url = format!("{}/user/remote/device/register", api.trim_end_matches('/'));
+                let header = format!("Authorization: Bearer {}", token);
+                let id = config::Config::get_id();
+                if !id.trim().is_empty() {
+                    let body = json!({
+                        "peer_id": id,
+                        "name": crate::common::hostname(),
+                        "platform": std::env::consts::OS,
+                        "version": client_version(),
+                    })
+                    .to_string();
+                    match crate::post_request_sync(url, body, &header) {
+                        Ok(text) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                let name = v
+                                    .get("data")
+                                    .unwrap_or(&v)
+                                    .get("account")
+                                    .and_then(|a| a.get("nickname"))
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("");
+                                if !name.is_empty() {
+                                    *ACCOUNT_NAME.write().unwrap() = name.to_owned();
+                                }
                             }
                         }
+                        Err(e) => log::debug!("device heartbeat failed: {}", e),
                     }
-                    Err(e) => log::debug!("device heartbeat failed: {}", e),
                 }
             }
             std::thread::sleep(Duration::from_secs(60));
@@ -179,7 +201,7 @@ fn client_version() -> String {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::VERSION.to_owned())
+        .unwrap_or_else(|| RELEASE_VERSION.to_owned())
 }
 
 #[derive(Clone)]
@@ -204,23 +226,57 @@ fn env_or(option: &str, env_key: &str) -> String {
 }
 
 fn broker_config() -> Option<BrokerConfig> {
-    let mut api = env_or(OPTION_API, "QHD_REMOTE_API");
-    if api.is_empty() {
-        api = DEFAULT_API.to_owned();
-    }
-    let product = env_or(OPTION_PRODUCT, "QHD_REMOTE_PRODUCT");
-    let key = env_or(OPTION_KEY, "QHD_REMOTE_API_KEY");
-    if product.is_empty() || key.is_empty() {
-        return None;
-    }
-    let max_minutes = env_or(OPTION_MAX_MINUTES, "QHD_REMOTE_MAX_MINUTES")
-        .parse::<u32>()
-        .unwrap_or(60)
-        .clamp(1, 1440);
-    let app_id = std::env::var("QHD_REMOTE_APP_ID")
+    let env_api = env_or(OPTION_API, "QHD_REMOTE_API");
+    let env_product = env_or(OPTION_PRODUCT, "QHD_REMOTE_PRODUCT");
+    let env_key = env_or(OPTION_KEY, "QHD_REMOTE_API_KEY");
+    let env_max = env_or(OPTION_MAX_MINUTES, "QHD_REMOTE_MAX_MINUTES");
+    let env_app_id = std::env::var("QHD_REMOTE_APP_ID")
         .unwrap_or_default()
         .trim()
         .to_owned();
+    // 独立模式（非 Windows 端）没有宿主注入，从本地配置读付费档位与密钥。
+    #[cfg(not(target_os = "windows"))]
+    let stored = if env_product.is_empty() || env_key.is_empty() {
+        standalone::paid_broker()
+    } else {
+        None
+    };
+    #[cfg(target_os = "windows")]
+    let stored: Option<standalone::StoredBroker> = None;
+    let api = if !env_api.is_empty() {
+        env_api
+    } else if let Some(s) = stored.as_ref().map(|s| s.api.as_str()).filter(|s| !s.is_empty()) {
+        s.to_owned()
+    } else {
+        DEFAULT_API.to_owned()
+    };
+    let product = if !env_product.is_empty() {
+        env_product
+    } else {
+        stored.as_ref().map(|s| s.product.clone()).unwrap_or_default()
+    };
+    let key = if !env_key.is_empty() {
+        env_key
+    } else {
+        stored.as_ref().map(|s| s.key.clone()).unwrap_or_default()
+    };
+    if product.is_empty() || key.is_empty() {
+        return None;
+    }
+    let max_minutes_raw = if !env_max.is_empty() {
+        env_max
+    } else {
+        stored
+            .as_ref()
+            .map(|s| s.max_minutes.to_string())
+            .unwrap_or_default()
+    };
+    let max_minutes = max_minutes_raw.parse::<u32>().unwrap_or(60).clamp(1, 1440);
+    let app_id = if !env_app_id.is_empty() {
+        env_app_id
+    } else {
+        stored.map(|s| s.app_id).unwrap_or_default()
+    };
     Some(BrokerConfig {
         api,
         product,
@@ -243,8 +299,7 @@ fn host_mode_path() -> Option<std::path::PathBuf> {
     Some(exe.parent()?.parent()?.join("remote-mode.json"))
 }
 
-/// 应用页当前选择的模式；文件不存在或内容无效时返回 None（按宿主注入的配置判断）。
-pub fn host_mode() -> Option<String> {
+fn host_mode_file() -> Option<String> {
     let raw = std::fs::read_to_string(host_mode_path()?).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let mode = v.get("mode")?.as_str()?.trim().to_ascii_lowercase();
@@ -252,6 +307,22 @@ pub fn host_mode() -> Option<String> {
         "paid" => Some("paid".to_owned()),
         "free" => Some("free".to_owned()),
         _ => None,
+    }
+}
+
+/// 当前选择的模式：宿主模式文件优先；非 Windows 端没有宿主，回落到独立模式配置
+/// （配置不存在时返回 None，按宿主注入的配置/默认免费判断）。
+pub fn host_mode() -> Option<String> {
+    if let Some(mode) = host_mode_file() {
+        return Some(mode);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        return standalone::stored_mode();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        None
     }
 }
 
@@ -267,6 +338,50 @@ pub fn broker_enabled() -> bool {
 /// 免费模式（没有中继计费配置）不允许静默回退中继，避免不扣费使用中继。
 pub fn block_relay_without_billing() -> bool {
     !broker_enabled()
+}
+
+/// 独立模式（非 Windows 端设置页）的账号/模式/档位操作，返回 JSON 字符串。
+pub fn remote_status() -> String {
+    standalone::remote_status()
+}
+
+pub fn remote_send_sms(phone: &str) -> String {
+    standalone::remote_send_sms(phone)
+}
+
+pub fn remote_login_sms(phone: &str, code: &str) -> String {
+    standalone::remote_login_sms(phone, code)
+}
+
+pub fn remote_login_password(
+    account: &str,
+    password: &str,
+    captcha_id: &str,
+    captcha_code: &str,
+) -> String {
+    standalone::remote_login_password(account, password, captcha_id, captcha_code)
+}
+
+pub fn remote_captcha() -> String {
+    standalone::remote_captcha()
+}
+
+pub fn remote_logout() -> String {
+    standalone::remote_logout()
+}
+
+pub fn remote_tiers() -> String {
+    standalone::remote_tiers()
+}
+
+pub fn remote_set_mode(
+    mode: &str,
+    product_id: i64,
+    product_public_id: &str,
+    tier_name: &str,
+    max_minutes: i64,
+) -> String {
+    standalone::remote_set_mode(mode, product_id, product_public_id, tier_name, max_minutes)
 }
 
 /// 免费模式直连失败时给用户的提示（带原因，指向中继付费）。
@@ -1008,8 +1123,83 @@ mod tests {
             ("QHD_REMOTE_PRODUCT", "pa_test"),
             ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
             ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+            ("QHD_REMOTE_STANDALONE_FILE", "Z:/definitely-not-exist/qhd-remote.json"),
         ]);
         assert_eq!(host_mode(), None);
         assert!(broker_enabled());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn standalone_temp_file(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qhd-standalone-{}-{}-{}",
+            tag,
+            std::process::id(),
+            PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("qhd-remote.json")
+    }
+
+    // 独立模式（非 Windows）：配置文件里的模式/密钥驱动连接行为，切免费立即生效。
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn standalone_config_drives_mode_and_broker() {
+        let _guard = lock_env();
+        let file = standalone_temp_file("broker");
+        std::fs::write(
+            &file,
+            r#"{"mode":"paid","product_id":7,"product_public_id":"pa_tier","tier_name":"流畅","max_minutes":45,"api_key":"qhdok_1.secret","api":"http://127.0.0.1:9"}"#,
+        )
+        .unwrap();
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_STANDALONE_FILE", file.to_str().unwrap()),
+            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+        ]);
+        assert_eq!(host_mode().as_deref(), Some("paid"));
+        assert!(broker_enabled());
+        let cfg = broker_config().expect("独立付费配置应生效");
+        assert_eq!(cfg.product, "pa_tier");
+        assert_eq!(cfg.key, "qhdok_1.secret");
+        assert_eq!(cfg.max_minutes, 45);
+        assert_eq!(cfg.api, "http://127.0.0.1:9");
+
+        std::fs::write(
+            &file,
+            r#"{"mode":"free","product_id":7,"product_public_id":"pa_tier","api_key":"qhdok_1.secret"}"#,
+        )
+        .unwrap();
+        assert_eq!(host_mode().as_deref(), Some("free"));
+        assert!(!broker_enabled());
+        assert!(block_relay_without_billing());
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    // 切免费模式会落盘并回传状态；未登录时不需要网络。
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn standalone_set_free_mode_persists() {
+        let _guard = lock_env();
+        let file = standalone_temp_file("free");
+        let _env = EnvGuard::set(&[
+            ("QHD_REMOTE_STANDALONE_FILE", file.to_str().unwrap()),
+            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+        ]);
+        let out = remote_set_mode("free", 3, "pa_x", "高清", 30);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(v.get("mode").and_then(Value::as_str), Some("free"));
+        let raw = std::fs::read_to_string(&file).expect("应写入独立配置");
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.get("mode").and_then(Value::as_str), Some("free"));
+        assert_eq!(
+            saved.get("product_public_id").and_then(Value::as_str),
+            Some("pa_x")
+        );
+
+        drop(_env);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }

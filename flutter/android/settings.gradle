@@ -11,6 +11,8 @@ pluginManagement {
 
     repositories {
         google()
+        // Maven Central 对共享 runner 限流（429），先走阿里云镜像
+        maven { url 'https://maven.aliyun.com/repository/public' }
         mavenCentral()
         gradlePluginPortal()
     }

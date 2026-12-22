@@ -1249,6 +1249,50 @@ class RustdeskImpl {
     return Future.value('');
   }
 
+  String qhRemoteStatus({dynamic hint}) {
+    return '{"ok":true,"logged_in":false,"mode":"free","version":"","platform":"web"}';
+  }
+
+  Future<String> qhRemoteSendSms({required String phone, dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteLoginSms(
+      {required String phone, required String code, dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteLoginPassword(
+      {required String account,
+      required String password,
+      required String captchaId,
+      required String captchaCode,
+      dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteCaptcha({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteLogout({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteTiers({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteSetMode(
+      {required String mode,
+      required int productId,
+      required String productPublicId,
+      required String tierName,
+      required int maxMinutes,
+      dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
   Future<String> cmGetClientsState({dynamic hint}) {
     throw UnimplementedError("cmGetClientsState");
   }
