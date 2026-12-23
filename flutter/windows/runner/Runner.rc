@@ -92,9 +92,9 @@ BEGIN
             VALUE "CompanyName", "千行数智" "\0"
             VALUE "FileDescription", "千行远程" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "rustdesk" "\0"
+            VALUE "InternalName", "QianHangRemote" "\0"
             VALUE "LegalCopyright", "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved." "\0"
-            VALUE "OriginalFilename", "rustdesk.exe" "\0"
+            VALUE "OriginalFilename", "QianHangRemote.exe" "\0"
             VALUE "ProductName", "千行远程" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END

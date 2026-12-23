@@ -54,6 +54,20 @@ struct StandaloneConfig {
     /// 客户端内主动退出登录后忽略旧桌面宿主注入的登录态/令牌，直到客户端内重新登录。
     #[serde(default)]
     ignore_host: bool,
+    /// 上次登录使用的账号（手机号/邮箱），用于登录页回填。
+    #[serde(default)]
+    last_account: String,
+    /// 上次登录方式：password | sms。
+    #[serde(default)]
+    login_method: String,
+    /// 已选择「稍后」的更新版本与日期（同版本当天不再反复弹窗）。
+    #[serde(default)]
+    skipped_update_version: String,
+    #[serde(default)]
+    skipped_update_day: String,
+    /// 登录态失效提示（刷新令牌失败时写入，展示在登录页）。
+    #[serde(default)]
+    session_notice: String,
 }
 
 pub(super) struct StoredBroker {
@@ -289,24 +303,45 @@ fn store_tokens(cfg: &mut StandaloneConfig, tokens: &Value) -> std::result::Resu
     Ok(())
 }
 
+fn clear_session(cfg: &mut StandaloneConfig, notice: &str) {
+    cfg.access_token.clear();
+    cfg.refresh_token.clear();
+    cfg.device_token.clear();
+    cfg.account.clear();
+    cfg.phone.clear();
+    cfg.api_key.clear();
+    cfg.mode = "free".to_owned();
+    cfg.product_id = 0;
+    cfg.product_public_id.clear();
+    cfg.tier_name.clear();
+    cfg.max_minutes = 0;
+    cfg.session_notice = notice.to_owned();
+    *ACCOUNT_NAME.write().unwrap() = String::new();
+    let _ = save(cfg);
+}
+
 fn refresh_access_token(cfg: &mut StandaloneConfig) -> std::result::Result<(), String> {
     if cfg.refresh_token.trim().is_empty() {
+        clear_session(cfg, "登录已过期，请重新登录");
         return Err("登录已过期，请重新登录".to_owned());
     }
     let base = resolve_api(cfg);
-    let data = request(
+    let result = request(
         "POST",
         &format!("{}/user/refresh", base),
         None,
         Some(json!({ "refresh_token": cfg.refresh_token })),
-    )
-    .map_err(|e| {
-        if e.status == 401 {
-            "登录已过期，请重新登录".to_owned()
-        } else {
-            e.message
+    );
+    let data = match result {
+        Ok(v) => v,
+        Err(e) => {
+            if e.status == 401 || e.status == 400 || e.status == 403 {
+                clear_session(cfg, "登录已过期，请重新登录");
+                return Err("登录已过期，请重新登录".to_owned());
+            }
+            return Err(e.message);
         }
-    })?;
+    };
     let tokens = data.get("tokens").cloned().unwrap_or(Value::Null);
     store_tokens(cfg, &tokens)?;
     save(cfg).map_err(|e| format!("保存登录状态失败：{}", e))
@@ -377,6 +412,7 @@ fn apply_login(
     cfg: &mut StandaloneConfig,
     data: &Value,
     fallback_account: &str,
+    method: &str,
 ) -> std::result::Result<(), String> {
     let tokens = data.get("tokens").cloned().unwrap_or(Value::Null);
     store_tokens(cfg, &tokens)?;
@@ -398,6 +434,15 @@ fn apply_login(
         .unwrap_or(fallback_account)
         .trim()
         .to_owned();
+    if !fallback_account.trim().is_empty() {
+        cfg.last_account = fallback_account.trim().chars().take(120).collect();
+    } else if !account.is_empty() {
+        cfg.last_account = account.chars().take(120).collect();
+    }
+    if !method.is_empty() {
+        cfg.login_method = method.to_owned();
+    }
+    cfg.session_notice.clear();
     cfg.account = if nickname.is_empty() {
         account.clone()
     } else {
@@ -441,6 +486,11 @@ fn status_value() -> Value {
         "blocked": cfg.blocked,
         "block_reason": cfg.block_reason,
         "warning": cfg.warning,
+        "last_account": cfg.last_account,
+        "login_method": cfg.login_method,
+        "skipped_update_version": cfg.skipped_update_version,
+        "skipped_update_day": cfg.skipped_update_day,
+        "notice": cfg.session_notice,
         "web_base": super::WEB_BASE,
         "consumption_url": super::WEB_CONSUMPTION_URL,
         "recharge_url": super::WEB_RECHARGE_URL,
@@ -493,7 +543,7 @@ pub(super) fn remote_login_sms(phone: &str, code: &str) -> String {
         Some(body),
     ) {
         Ok(data) => {
-            if let Err(e) = apply_login(&mut cfg, &data, phone) {
+            if let Err(e) = apply_login(&mut cfg, &data, phone, "sms") {
                 return err_json(&e);
             }
             match save(&cfg) {
@@ -528,7 +578,7 @@ pub(super) fn remote_login_password(
     });
     match request("POST", &format!("{}/user/login", base), None, Some(body)) {
         Ok(data) => {
-            if let Err(e) = apply_login(&mut cfg, &data, account) {
+            if let Err(e) = apply_login(&mut cfg, &data, account, "password") {
                 return err_json(&e);
             }
             match save(&cfg) {
@@ -567,8 +617,35 @@ pub(super) fn remote_logout() -> String {
     cfg.phone.clear();
     cfg.api_key.clear();
     cfg.mode = "free".to_owned();
+    cfg.product_id = 0;
+    cfg.product_public_id.clear();
+    cfg.tier_name.clear();
+    cfg.max_minutes = 0;
+    cfg.session_notice.clear();
+    cfg.warning = None;
     cfg.ignore_host = true;
     *ACCOUNT_NAME.write().unwrap() = String::new();
+    match save(&cfg) {
+        Ok(_) => ok_json(status_value()),
+        Err(e) => err_json(&format!("保存失败：{}", e)),
+    }
+}
+
+/// 客户端偏好（记住上次账号/登录方式、更新弹窗稍后选择），保存在同一份配置文件。
+pub(super) fn remote_set_pref(key: &str, value: &str) -> String {
+    let mut cfg = load().unwrap_or_default();
+    let value = value.trim();
+    match key {
+        "last_account" => cfg.last_account = value.chars().take(120).collect(),
+        "login_method" => {
+            cfg.login_method = if value == "sms" { "sms" } else { "password" }.to_owned()
+        }
+        "skipped_update_version" => {
+            cfg.skipped_update_version = value.chars().take(40).collect()
+        }
+        "skipped_update_day" => cfg.skipped_update_day = value.chars().take(10).collect(),
+        _ => return err_json("未知的设置项"),
+    }
     match save(&cfg) {
         Ok(_) => ok_json(status_value()),
         Err(e) => err_json(&format!("保存失败：{}", e)),

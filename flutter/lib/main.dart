@@ -371,6 +371,7 @@ void _runApp(
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
+      locale: const Locale('zh', 'CN'),
       supportedLocales: supportedLocales,
       navigatorObservers: [
         // FirebaseAnalyticsObserver(analytics: analytics),
@@ -512,7 +513,8 @@ class _AppState extends State<App> with WidgetsBindingObserver {
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
           ],
-          supportedLocales: supportedLocales,
+          locale: const Locale('zh', 'CN'),
+      supportedLocales: supportedLocales,
           navigatorObservers: [
             // FirebaseAnalyticsObserver(analytics: analytics),
             BotToastNavigatorObserver(),

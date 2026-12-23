@@ -5,6 +5,8 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
 
+import 'qianhang_ui.dart';
+
 /// 每次连接前弹出：先选免费 P2P 或中继付费（可选档位、显示余额与去充值），确认后写入模式并继续连接。
 Future<bool> showQianHangConnectModeDialog(BuildContext context) async {
   final res = await showDialog<bool>(
@@ -26,6 +28,7 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
   Map<String, dynamic> _status = const {};
   List<Map<String, dynamic>> _tiers = [];
   bool _loading = true;
+  bool _loadingBalance = true;
   bool _busy = false;
   String _mode = 'free';
   String _selectedPublicId = '';
@@ -45,12 +48,12 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
         _selectedPublicId = (v['product_public_id'] ?? '').toString();
       }
     } catch (_) {}
-    _load();
+    _loadTiers();
+    _loadBalance();
   }
 
-  Future<void> _load() async {
+  Future<void> _loadTiers() async {
     List<Map<String, dynamic>> tiers = [];
-    double? balance;
     try {
       final raw = await bind.qhRemoteTiers();
       final v = jsonDecode(raw);
@@ -61,6 +64,25 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
             .toList();
       }
     } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _tiers = tiers;
+      if (tiers.isNotEmpty &&
+          !tiers.any((t) => (t['product_public_id'] ?? '').toString() == _selectedPublicId)) {
+        _selectedPublicId = (tiers.first['product_public_id'] ?? '').toString();
+      }
+      _loading = false;
+    });
+  }
+
+  Future<void> _loadBalance() async {
+    if (!_loggedIn) {
+      if (mounted) {
+        setState(() => _loadingBalance = false);
+      }
+      return;
+    }
+    double? balance;
     try {
       final raw = await bind.qhRemoteBalance();
       final v = jsonDecode(raw);
@@ -71,13 +93,8 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
     } catch (_) {}
     if (!mounted) return;
     setState(() {
-      _tiers = tiers;
       _balanceYuan = balance;
-      if (tiers.isNotEmpty &&
-          !tiers.any((t) => (t['product_public_id'] ?? '').toString() == _selectedPublicId)) {
-        _selectedPublicId = (tiers.first['product_public_id'] ?? '').toString();
-      }
-      _loading = false;
+      _loadingBalance = false;
     });
   }
 
@@ -97,6 +114,19 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
     final tier = _selectedTier;
     if (tier == null) return false;
     return !_balanceInsufficient;
+  }
+
+  String _friendlyError(String raw) {
+    final lower = raw.toLowerCase();
+    if (raw.contains('余额不足')) return '账户余额不足，请先充值后再使用中继付费';
+    if (raw.contains('同时最多')) return '已有其他远程会话正在进行，请稍后重试';
+    if (raw.contains('登录') || lower.contains('401') || raw.contains('授权')) {
+      return '登录状态已失效，请重新登录后再试';
+    }
+    if (raw.contains('超时') || lower.contains('timeout') || lower.contains('timed out')) {
+      return '网络请求超时，请检查网络后重试';
+    }
+    return raw.isEmpty ? '设置连接方式失败，请稍后重试' : raw;
   }
 
   Future<void> _confirm() async {
@@ -133,12 +163,12 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
       }
       setState(() {
         _busy = false;
-        _error = (v is Map ? v['error'] : null)?.toString() ?? '设置连接模式失败';
+        _error = _friendlyError((v is Map ? v['error'] : null)?.toString() ?? '');
       });
-    } catch (e) {
+    } catch (_) {
       setState(() {
         _busy = false;
-        _error = '设置连接模式失败：$e';
+        _error = '设置连接方式失败，请稍后重试';
       });
     }
   }
@@ -153,120 +183,174 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
     } catch (_) {}
   }
 
-  Widget _tierTile(Map<String, dynamic> tier) {
+  Widget _tierCard(Map<String, dynamic> tier) {
     final publicId = (tier['product_public_id'] ?? '').toString();
-    final name = (tier['name'] ?? '').toString();
-    final mbps = tier['bandwidth_mbps'];
+    final mbps = (tier['bandwidth_mbps'] ?? '').toString();
     final micro = (tier['price_micro_per_minute'] as num?)?.toDouble() ?? 0;
     final price = (micro / 1000000).toStringAsFixed(2);
-    return RadioListTile<String>(
-      value: publicId,
-      groupValue: _selectedPublicId,
-      dense: true,
-      onChanged: _busy
-          ? null
-          : (v) => setState(() => _selectedPublicId = (v ?? '').toString()),
-      title: Text('$name · ${mbps}M · ¥$price/分钟'),
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: QhTierCard(
+        name: (tier['name'] ?? '').toString(),
+        mbps: mbps,
+        priceYuan: price,
+        selected: publicId == _selectedPublicId,
+        enabled: !_busy,
+        onTap: () => setState(() => _selectedPublicId = publicId),
+      ),
+    );
+  }
+
+  Widget _balanceRow() {
+    final text = _loadingBalance
+        ? '余额查询中…'
+        : (_balanceYuan != null
+            ? '余额 ¥${_balanceYuan!.toStringAsFixed(2)}${_balanceInsufficient ? '（余额不足）' : ''}'
+            : '余额 —');
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+      decoration: BoxDecoration(
+        color: qhFieldFill,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.account_balance_wallet_outlined,
+            size: 16,
+            color: _balanceInsufficient ? qhDanger : qhSub,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: _balanceInsufficient ? qhDanger : qhInk,
+              ),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: _balanceInsufficient ? qhDanger : qhAccent,
+              textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            onPressed: _busy ? null : _openRecharge,
+            child: Text(_balanceInsufficient ? '去充值' : '充值'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _paidSection() {
+    if (!_loggedIn) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: QhErrorBox(message: '请先登录千行远程账号后再使用中继付费'),
+      );
+    }
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: Center(
+          child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_tiers.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 12),
+            child: Text('暂无可用档位', style: TextStyle(fontSize: 13, color: qhSub)),
+          )
+        else
+          ..._tiers.map(_tierCard),
+        _balanceRow(),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final errorStyle = TextStyle(color: Theme.of(context).colorScheme.error);
+    final freeSelected = _mode == 'free';
+    final paidSelected = _mode == 'paid';
     return Dialog(
+      backgroundColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 400),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+        constraints: const BoxConstraints(maxWidth: 430),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 14),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
                 '选择连接方式',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: qhInk),
               ),
-              const SizedBox(height: 6),
-              if (!_loggedIn)
-                const Padding(
-                  padding: EdgeInsets.only(bottom: 6),
-                  child: Text('请先登录千行远程账号'),
-                ),
-              RadioListTile<String>(
-                value: 'free',
-                groupValue: _mode,
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                onChanged: _busy ? null : (v) => setState(() => _mode = 'free'),
-                title: const Text('免费 P2P'),
-                subtitle: const Text('直连免费'),
-              ),
-              RadioListTile<String>(
-                value: 'paid',
-                groupValue: _mode,
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                onChanged: (_busy || !_loggedIn)
-                    ? null
-                    : (v) => setState(() => _mode = 'paid'),
-                title: const Text('中继付费'),
-                subtitle: const Text('仅控制端计费'),
-              ),
-              if (_mode == 'paid') ...[
-                if (_loading)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
-                  )
-                else ...[
-                  ..._tiers.map(_tierTile),
-                  if (_tiers.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 4),
-                      child: Text('暂无可用档位'),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: QhSelectCard(
+                      selected: freeSelected,
+                      enabled: !_busy,
+                      leading: Icon(Icons.link, size: 20, color: freeSelected ? qhAccent : qhSub),
+                      title: '免费 P2P',
+                      subtitle: '直连免费',
+                      onTap: () => setState(() => _mode = 'free'),
                     ),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4, top: 2),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            _balanceYuan != null
-                                ? (_balanceInsufficient
-                                    ? '余额 ¥${_balanceYuan!.toStringAsFixed(2)}（余额不足）'
-                                    : '余额 ¥${_balanceYuan!.toStringAsFixed(2)}')
-                                : '余额 —',
-                            style: _balanceInsufficient ? errorStyle : null,
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: _busy ? null : _openRecharge,
-                          child: const Text('去充值'),
-                        ),
-                      ],
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: QhSelectCard(
+                      selected: paidSelected,
+                      enabled: !_busy && _loggedIn,
+                      leading: Icon(Icons.bolt, size: 20, color: paidSelected ? qhAccent : qhSub),
+                      title: '中继付费',
+                      subtitle: '仅控制端计费',
+                      onTap: () => setState(() => _mode = 'paid'),
                     ),
                   ),
                 ],
-              ],
-              if (_error.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(_error, style: errorStyle),
-                ),
-              const SizedBox(height: 8),
+              ),
+              if (_mode == 'paid') _paidSection(),
+              if (_error.isNotEmpty) QhErrorBox(message: _error, margin: const EdgeInsets.only(top: 12)),
+              const SizedBox(height: 16),
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   TextButton(
+                    style: TextButton.styleFrom(foregroundColor: qhSub),
                     onPressed: _busy ? null : () => Navigator.of(context).pop(false),
                     child: const Text('取消'),
                   ),
                   const SizedBox(width: 8),
-                  ElevatedButton(
-                    onPressed: _canConfirm ? _confirm : null,
-                    child: _busy
-                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Text('开始连接'),
+                  SizedBox(
+                    height: 40,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: qhAccent,
+                        disabledBackgroundColor: qhAccent.withOpacity(0.35),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                      ),
+                      onPressed: _canConfirm ? _confirm : null,
+                      child: _busy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            )
+                          : const Text('开始连接'),
+                    ),
                   ),
                 ],
               ),

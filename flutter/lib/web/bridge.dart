@@ -1279,6 +1279,11 @@ class RustdeskImpl {
     return '{"ok":false,"error":"not supported"}';
   }
 
+  Future<String> qhRemoteSetPref(
+      {required String key, required String value, dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
   Future<String> qhRemoteBalance({dynamic hint}) async {
     return '{"ok":false,"error":"not supported"}';
   }

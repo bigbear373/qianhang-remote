@@ -1858,6 +1858,10 @@ pub fn qh_remote_ack_warning(id: String) -> String {
     crate::qianhang::remote_ack_warning(&id)
 }
 
+pub fn qh_remote_set_pref(key: String, value: String) -> String {
+    crate::qianhang::remote_set_pref(&key, &value)
+}
+
 pub fn qh_remote_balance() -> String {
     crate::qianhang::remote_balance()
 }

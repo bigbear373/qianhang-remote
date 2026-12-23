@@ -80,7 +80,7 @@ pub const WEB_RECHARGE_URL: &str = "https://ai.qianhangdi.com/recharge";
 pub const WEB_REGISTER_URL: &str = "https://ai.qianhangdi.com/register";
 
 /// 跨平台客户端发布版本（无 `version.txt` 的平台用它上报设备版本 / 更新比对）。
-const RELEASE_VERSION: &str = "1.2.0";
+const RELEASE_VERSION: &str = "1.3.0";
 pub(crate) const RELEASE_VERSION_VALUE: &str = RELEASE_VERSION;
 
 #[path = "qianhang_standalone.rs"]
@@ -89,16 +89,6 @@ mod standalone;
 mod update;
 
 pub const APP_NAME: &str = "千行远程";
-
-/// 读取 exe 同目录的 `qianhang.json`（应用包 `client/` 里带一份）。
-/// 保留用于兼容旧包/环境探测，但服务器配置不再允许被它覆盖。
-#[allow(dead_code)]
-fn qianhang_json() -> Option<Value> {
-    let exe = std::env::current_exe().ok()?;
-    let path = exe.parent()?.join("qianhang.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
 
 /// 在 load_custom_client 之后调用：锁定品牌名、内置服务器配置与隐藏项。
 pub fn apply_defaults() {
@@ -112,6 +102,9 @@ pub fn apply_defaults() {
         // 账号登录/通讯录尚未对接平台（/api/login-options 未实现），
         // 隐藏客户端自带的登录/账号入口，避免用户点击后看到解析错误。
         hard.entry("disable-account".to_owned())
+            .or_insert_with(|| "Y".to_owned());
+        // 关于页隐藏 powered-by 等上游入口，只保留千行远程与 AGPL 源码链接。
+        hard.entry("hide-powered-by-me".to_owned())
             .or_insert_with(|| "Y".to_owned());
     }
     // 隐藏服务器/网络/代理/WebSocket 配置入口，只保留 ID 显示。
@@ -138,6 +131,10 @@ pub fn apply_defaults() {
     }
     // 开源 hbbs 只通过 UDP 21116 管理在线注册（TCP 上 RegisterPk 返回 NOT_SUPPORT），
     // 保持上游默认的 UDP 注册，不要设置 disable-udp。
+    // 界面文案统一中文：固定语言，避免系统语言为英文时夹杂 RustDesk 英文文案。
+    if config::LocalConfig::get_option("lang").trim() != "zh-cn" {
+        config::LocalConfig::set_option("lang".to_owned(), "zh-cn".to_owned());
+    }
     start_device_heartbeat();
 }
 
@@ -457,6 +454,10 @@ pub fn remote_ack_warning(id: &str) -> String {
     standalone::remote_ack_warning(id)
 }
 
+pub fn remote_set_pref(key: &str, value: &str) -> String {
+    standalone::remote_set_pref(key, value)
+}
+
 pub fn remote_balance() -> String {
     standalone::remote_balance()
 }
@@ -484,7 +485,7 @@ pub fn remote_quit() {
 /// 免费模式直连失败时给用户的提示（带原因，指向中继付费）。
 pub fn no_relay_hint(reason: &str) -> String {
     format!(
-        "直连失败（{reason}）。免费模式不会自动走中继，请返回千行远程应用选择「中继付费」后重新连接。"
+        "直连失败（{reason}）。免费 P2P 不会自动走中继，请重新连接并选择「中继付费」。"
     )
 }
 
@@ -496,14 +497,14 @@ pub fn relay_error_hint(raw: &str) -> String {
         return format!("中继计费余额不足（{raw}），请充值后重试");
     }
     if raw.contains("同时最多") {
-        return format!("{raw}，请稍后重试或在千行远程应用结束其他会话");
+        return format!("{raw}，请稍后重试，或在「设置 → 连接通道」结束其他会话");
     }
     if raw.contains("会话已结束") || raw.contains("未找到") || lower.contains(" 404") {
         return "会话已失效，请重新连接".to_owned();
     }
     if raw.contains("未上架") || raw.contains("档位") || raw.contains("未配置中继节点")
     {
-        return format!("中继档位配置异常：{raw}，请返回千行远程应用重新选择档位");
+        return format!("中继档位配置异常（{raw}），请在「设置 → 连接通道」重新选择档位");
     }
     if lower.contains("401")
         || lower.contains("403")
@@ -512,7 +513,7 @@ pub fn relay_error_hint(raw: &str) -> String {
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
     {
-        return "计费授权已失效，请返回千行远程应用重新选择档位后打开客户端".to_owned();
+        return "计费授权已失效，请在「设置 → 连接通道」重新选择档位后重试".to_owned();
     }
     if lower.contains("timed out")
         || lower.contains("timeout")

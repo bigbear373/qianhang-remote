@@ -16,36 +16,40 @@ use hbb_common::log;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const DEFAULT_BASE: &str = "https://ai.qianhangdi.com/dl/remote-client";
+/// 更新清单主地址：OSS CDN（不占服务器带宽）。旧地址保留为自动回退。
+const DEFAULT_BASE: &str = "https://qhszoss.yaoshukeji.com/remote-client";
+const FALLBACK_BASE: &str = "https://ai.qianhangdi.com/dl/remote-client";
 
 static STATE: Mutex<Option<Value>> = Mutex::new(None);
 static BUSY: Mutex<bool> = Mutex::new(false);
 
-fn update_base() -> String {
+fn env_update_base() -> Option<String> {
     std::env::var("QHD_REMOTE_UPDATE_BASE")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_owned())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE.to_owned())
+}
+
+fn update_base() -> String {
+    env_update_base().unwrap_or_else(|| DEFAULT_BASE.to_owned())
 }
 
 fn current_version() -> String {
     super::client_version()
 }
 
-fn manifest_url() -> String {
-    let base = update_base();
+fn manifest_path() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        format!("{}/macos/latest.json", base)
+        "/macos/latest.json"
     }
     #[cfg(target_os = "android")]
     {
-        format!("{}/android/latest.json", base)
+        "/android/latest.json"
     }
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     {
-        format!("{}/latest.json", base)
+        "/latest.json"
     }
 }
 
@@ -142,6 +146,19 @@ fn pick_manifest_entry(v: &Value) -> (String, String, String, u64) {
     } else {
         url
     };
+    // 兼容只有安装器地址的清单：自更新退回便携包 / 安装器。
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut url = url;
+    #[cfg(target_os = "windows")]
+    if url.is_empty() {
+        for key in ["portable_url", "installer_url"] {
+            let alt = str_of(v, key);
+            if !alt.is_empty() {
+                url = alt;
+                break;
+            }
+        }
+    }
     let sha = str_of(entry, "sha256");
     let sha = if sha.is_empty() {
         str_of(v, "sha256")
@@ -156,14 +173,13 @@ fn pick_manifest_entry(v: &Value) -> (String, String, String, u64) {
     (ver, url, sha, size)
 }
 
-fn fetch_manifest() -> Result<Value> {
-    let url = manifest_url();
+fn fetch_manifest_from(url: &str) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()?;
     let resp = client
-        .get(&url)
+        .get(url)
         .header(
             "User-Agent",
             format!("QianHangRemote/{}", current_version()),
@@ -178,6 +194,21 @@ fn fetch_manifest() -> Result<Value> {
         bail!("更新信息格式错误");
     }
     Ok(v)
+}
+
+fn fetch_manifest() -> Result<Value> {
+    let primary = format!("{}{}", update_base(), manifest_path());
+    match fetch_manifest_from(&primary) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            // 环境变量显式指定地址时不再回退，便于联调/测试。
+            if env_update_base().is_some() {
+                return Err(first_err);
+            }
+            let fallback = format!("{}{}", FALLBACK_BASE, manifest_path());
+            fetch_manifest_from(&fallback).map_err(|_| first_err)
+        }
+    }
 }
 
 pub(super) fn check_update() -> String {
@@ -354,7 +385,7 @@ fn ps_quote(s: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows(zip: &Path) -> Result<()> {
+fn install_windows(pkg: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
     let dir = exe
@@ -362,10 +393,36 @@ fn install_windows(zip: &Path) -> Result<()> {
         .ok_or_else(|| anyhow!("无法确定安装目录"))?
         .to_path_buf();
     let pid = std::process::id();
-    let stage = zip.with_extension("extracted");
+    let is_installer = pkg
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    let stage = pkg.with_extension("extracted");
     let script_path = std::env::temp_dir().join(format!("qhd_remote_update_{}.ps1", pid));
-    let script = format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
+    let script = if is_installer {
+        // 安装器（NSIS）静默覆盖安装到当前目录；安装器内会清理旧 rustdesk.exe 并启动新程序。
+        format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+try {{ Wait-Process -Id {pid} -Timeout 20 }} catch {{}}
+Start-Sleep -Milliseconds 800
+$pkg = '{pkg}'
+$dest = '{dest}'
+Start-Process -FilePath $pkg -ArgumentList '/S', "/D=$dest" -Wait
+$newExe = Join-Path $dest 'QianHangRemote.exe'
+if (Test-Path $newExe) {{
+  Start-Process -FilePath $newExe
+}} else {{
+  $oldExe = Join-Path $dest 'rustdesk.exe'
+  if (Test-Path $oldExe) {{ Start-Process -FilePath $oldExe }}
+}}
+"#,
+            pid = pid,
+            pkg = ps_quote(&pkg.to_string_lossy()),
+            dest = ps_quote(&dir.to_string_lossy()),
+        )
+    } else {
+        format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
 try {{ Wait-Process -Id {pid} -Timeout 20 }} catch {{}}
 Start-Sleep -Milliseconds 800
 $zip = '{zip}'
@@ -376,13 +433,21 @@ Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
 if (-not (Test-Path $stage)) {{ exit 1 }}
 robocopy $stage $dest /E /IS /IT /NFL /NDL /NJH /NJS /NP | Out-Null
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-Start-Process -FilePath (Join-Path $dest 'rustdesk.exe')
+$newExe = Join-Path $dest 'QianHangRemote.exe'
+$oldExe = Join-Path $dest 'rustdesk.exe'
+if (Test-Path $newExe) {{
+  Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
+  Start-Process -FilePath $newExe
+}} elseif (Test-Path $oldExe) {{
+  Start-Process -FilePath $oldExe
+}}
 "#,
-        pid = pid,
-        zip = ps_quote(&zip.to_string_lossy()),
-        dest = ps_quote(&dir.to_string_lossy()),
-        stage = ps_quote(&stage.to_string_lossy()),
-    );
+            pid = pid,
+            zip = ps_quote(&pkg.to_string_lossy()),
+            dest = ps_quote(&dir.to_string_lossy()),
+            stage = ps_quote(&stage.to_string_lossy()),
+        )
+    };
     std::fs::write(&script_path, script)?;
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([

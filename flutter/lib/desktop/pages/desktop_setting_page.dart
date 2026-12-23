@@ -2672,31 +2672,33 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('ID')}: $myId')
                       .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString(
-                        'https://github.com/bigbear373/qianhang-remote');
-                  },
-                  child: Text(
-                    'https://github.com/bigbear373/qianhang-remote',
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
+              if (!isCustomClient) ...[
+                InkWell(
+                    onTap: () {
+                      launchUrlString('https://rustdesk.com/privacy.html');
+                    },
+                    child: Text(
+                      translate('Privacy Statement'),
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
+                InkWell(
+                    onTap: () {
+                      launchUrlString('https://rustdesk.com');
+                    },
+                    child: Text(
+                      translate('Website'),
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
+              ] else
+                InkWell(
+                    onTap: () {
+                      launchUrlString(
+                          'https://github.com/bigbear373/qianhang-remote');
+                    },
+                    child: Text(
+                      '源码（AGPL-3.0）：https://github.com/bigbear373/qianhang-remote',
+                      style: linkStyle,
+                    ).marginSymmetric(vertical: 4.0)),
               Align(
                   alignment: Alignment.centerLeft,
                   child: loadPowered(context)),
@@ -2712,7 +2714,9 @@ class _AboutState extends State<_About> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
+                            isCustomClient
+                                ? 'Copyright © ${DateTime.now().toString().substring(0, 4)} 千行数智\n$license'
+                                : 'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
                             style: const TextStyle(color: Colors.white),
                           ),
                           Text(

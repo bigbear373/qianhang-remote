@@ -1492,6 +1492,15 @@ pub fn check_update_broker_process() -> ResultType<()> {
     Ok(())
 }
 
+/// 安装目录内的可执行文件名：千行远程用英文 QianHangRemote.exe，上游 RustDesk 保持原名。
+fn install_exe_file_name() -> String {
+    if crate::is_rustdesk() {
+        format!("{}.exe", crate::get_app_name())
+    } else {
+        "QianHangRemote.exe".to_owned()
+    }
+}
+
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
     let mut path = get_reg_of(&subkey, "InstallLocation");
     if path.is_empty() {
@@ -1502,7 +1511,7 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
         "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
         crate::get_app_name()
     );
-    let exe = format!("{}\\{}.exe", path, crate::get_app_name());
+    let exe = format!("{}\\{}", path, install_exe_file_name());
     (subkey, path, start_menu, exe)
 }
 
@@ -1538,13 +1547,13 @@ pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {
         .ok_or(anyhow!("Can't get file name of {src_exe}"))?
         .to_string_lossy()
         .to_string();
-    let app_name = crate::get_app_name();
-    if src_exe_filename == format!("{app_name}.exe") {
+    let exe_name = install_exe_file_name();
+    if src_exe_filename == exe_name {
         Ok("".to_owned())
     } else {
         Ok(format!(
             "
-        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"
+        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{exe_name}\"
         ",
         ))
     }

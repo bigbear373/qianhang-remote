@@ -6,7 +6,8 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
 
-import 'qianhang_settings.dart';
+import 'qianhang_login.dart';
+import 'qianhang_ui.dart';
 import 'qianhang_update.dart';
 
 /// 千行远程登录闸门：未登录 / 被管理员下线时拦截全部界面；已登录时展示 [child]，
@@ -67,6 +68,30 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
     } catch (_) {}
   }
 
+  void _onLoggedIn(Map<String, dynamic> status) {
+    _updateChecked = false;
+    if (mounted) {
+      setState(() => _status = status);
+    }
+    _load();
+  }
+
+  Future<void> _skipUpdate(String version, String today) async {
+    try {
+      await bind.qhRemoteSetPref(key: 'skipped_update_version', value: version);
+      await bind.qhRemoteSetPref(key: 'skipped_update_day', value: today);
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _status = {
+          ..._status,
+          'skipped_update_version': version,
+          'skipped_update_day': today,
+        };
+      });
+    }
+  }
+
   void _maybeCheckUpdate(Map<String, dynamic> v) {
     if (_updateChecked || _dialogOpen || v['logged_in'] != true || v['blocked'] == true) return;
     _updateChecked = true;
@@ -75,11 +100,21 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
       if (!mounted || res['has_update'] != true) return;
       final latest = (res['latest'] ?? '').toString();
       final current = (res['current'] ?? '').toString();
+      final today = qhToday();
+      final skippedVer = (_status['skipped_update_version'] ?? '').toString();
+      final skippedDay = (_status['skipped_update_day'] ?? '').toString();
+      // 同一版本点了「稍后」：当天不再提醒（按天一次）。
+      if (latest.isNotEmpty && latest == skippedVer && skippedDay == today) return;
+      if (!mounted || _dialogOpen) return;
+      final sizeText = qhFormatBytes(res['size']);
+      final content = sizeText.isEmpty
+          ? '当前版本 v$current'
+          : '当前版本 v$current，安装包约 $sizeText';
       final go = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: Text('发现新版本 v$latest'),
-          content: Text('当前版本 v$current'),
+          title: Text(latest.isNotEmpty ? '发现新版本 v$latest' : '发现新版本'),
+          content: Text(content),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
@@ -94,6 +129,8 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
       );
       if (go == true && mounted) {
         await showQianHangUpdateDialog(context, res);
+      } else if (go == false) {
+        await _skipUpdate(latest, today);
       }
     });
   }
@@ -105,7 +142,7 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
     if (id.isEmpty || id == _shownWarning) return;
     final title = (w['title'] ?? '').toString();
     final content = (w['content'] ?? '').toString();
-    final createdAt = (w['created_at'] ?? '').toString();
+    final createdAt = qhFormatTime((w['created_at'] ?? '').toString());
     _shownWarning = id;
     _dialogOpen = true;
     Future.microtask(() async {
@@ -129,7 +166,10 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
               if (createdAt.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: Text(createdAt, style: const TextStyle(fontSize: 12)),
+                  child: Text(
+                    createdAt,
+                    style: const TextStyle(fontSize: 12, color: qhSub),
+                  ),
                 ),
             ],
           ),
@@ -150,79 +190,91 @@ class _QianHangAuthGateState extends State<QianHangAuthGate> {
   }
 
   Widget _buildLogin() {
-    final base = _webUrl('web_base', 'https://ai.qianhangdi.com');
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
-              child: Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      '千行远程',
-                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => _openUrl(_webUrl('register_url', '$base/register')),
-                    child: const Text('注册'),
-                  ),
-                ],
-              ),
-            ),
-            const Expanded(child: QianHangRemoteSettings(loginOnly: true)),
-          ],
-        ),
-      ),
-    );
+    return QianHangLoginPage(status: _status, onLoggedIn: _onLoggedIn);
   }
 
   Widget _buildBlocked() {
     final base = _webUrl('web_base', 'https://ai.qianhangdi.com');
     final reason = (_status['block_reason'] ?? '').toString();
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Padding(
+      backgroundColor: const Color(0xFFF7F9FC),
+      body: Container(
+        decoration: qhPageGradient(),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.block, size: 48, color: Theme.of(context).colorScheme.error),
-                  const SizedBox(height: 12),
-                  const Text(
-                    '设备已被管理员下线',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-                  ),
-                  if (reason.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(reason, textAlign: TextAlign.center),
-                    ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 12,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: QhCard(
+                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      ElevatedButton(
-                        onPressed: () => _openUrl('$base/remote-devices'),
-                        child: const Text('去申诉'),
+                      const QianHangLogo(size: 56),
+                      const SizedBox(height: 12),
+                      const Text(
+                        '千行远程',
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: qhInk),
                       ),
-                      TextButton(
-                        onPressed: () async {
-                          try {
-                            await bind.qhRemoteLogout();
-                          } catch (_) {}
-                          _load();
-                        },
-                        child: const Text('退出登录'),
+                      const SizedBox(height: 20),
+                      Container(
+                        width: 48,
+                        height: 48,
+                        decoration: const BoxDecoration(color: qhDangerSoft, shape: BoxShape.circle),
+                        child: const Icon(Icons.block, size: 26, color: qhDanger),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text(
+                        '设备已被管理员下线',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: qhInk),
+                      ),
+                      if (reason.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            reason,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: qhSub, height: 1.5),
+                          ),
+                        ),
+                      const SizedBox(height: 20),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(0, 42),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10)),
+                              ),
+                              onPressed: () => _openUrl('$base/remote-devices'),
+                              child: const Text('去申诉'),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FilledButton(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: qhAccent,
+                                minimumSize: const Size(0, 42),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(10)),
+                              ),
+                              onPressed: () async {
+                                try {
+                                  await bind.qhRemoteLogout();
+                                } catch (_) {}
+                                _load();
+                              },
+                              child: const Text('退出登录'),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
