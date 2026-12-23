@@ -51,6 +51,9 @@ struct StandaloneConfig {
     warning: Option<Value>,
     #[serde(default)]
     last_warning_id: String,
+    /// 客户端内主动退出登录后忽略旧桌面宿主注入的登录态/令牌，直到客户端内重新登录。
+    #[serde(default)]
+    ignore_host: bool,
 }
 
 pub(super) struct StoredBroker {
@@ -401,6 +404,7 @@ fn apply_login(
         nickname
     };
     cfg.phone = account;
+    cfg.ignore_host = false;
     fetch_device_token(cfg);
     Ok(())
 }
@@ -414,12 +418,7 @@ fn status_value() -> Value {
             "free".to_owned()
         }
     });
-    let hosted = std::env::var("QHD_REMOTE_MODE_FILE")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-        || std::env::var("QHD_REMOTE_API_KEY")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
+    let hosted = hosted_active();
     let live_account = account_name();
     let account = if live_account.is_empty() {
         cfg.account.clone()
@@ -568,6 +567,7 @@ pub(super) fn remote_logout() -> String {
     cfg.phone.clear();
     cfg.api_key.clear();
     cfg.mode = "free".to_owned();
+    cfg.ignore_host = true;
     *ACCOUNT_NAME.write().unwrap() = String::new();
     match save(&cfg) {
         Ok(_) => ok_json(status_value()),
@@ -575,14 +575,8 @@ pub(super) fn remote_logout() -> String {
     }
 }
 
-fn effective_device_token(cfg: &StandaloneConfig) -> String {
-    if let Ok(v) = std::env::var("QHD_REMOTE_DEVICE_TOKEN") {
-        let v = v.trim();
-        if !v.is_empty() {
-            return v.to_owned();
-        }
-    }
-    cfg.device_token.trim().to_owned()
+pub(super) fn ignore_host() -> bool {
+    load().map(|c| c.ignore_host).unwrap_or(false)
 }
 
 fn hosted_env() -> bool {
@@ -592,6 +586,53 @@ fn hosted_env() -> bool {
         || std::env::var("QHD_REMOTE_API_KEY")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false)
+}
+
+/// 旧桌面宿主登录态是否生效（客户端内退出登录后不再生效）。
+pub(super) fn hosted_active() -> bool {
+    hosted_env() && !ignore_host()
+}
+
+fn env_device_token() -> String {
+    if !hosted_active() {
+        return String::new();
+    }
+    std::env::var("QHD_REMOTE_DEVICE_TOKEN")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+fn effective_device_token(cfg: &StandaloneConfig) -> String {
+    if !cfg.access_token.trim().is_empty() || cfg.ignore_host {
+        let t = cfg.device_token.trim().to_owned();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let env_tok = env_device_token();
+    if !env_tok.is_empty() {
+        return env_tok;
+    }
+    cfg.device_token.trim().to_owned()
+}
+
+/// 心跳使用的设备令牌：客户端内已登录优先用客户端账号的设备令牌，其次旧宿主注入。
+pub(super) fn heartbeat_token() -> String {
+    if logged_in() {
+        let t = device_token();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let env_tok = env_device_token();
+    if !env_tok.is_empty() {
+        return env_tok;
+    }
+    if logged_in() {
+        return device_token();
+    }
+    String::new()
 }
 
 pub(super) fn remote_tiers() -> String {
@@ -702,7 +743,13 @@ pub(super) fn remote_set_mode(
         return err_json("未知的连接模式");
     }
     if cfg.access_token.trim().is_empty() {
-        if !hosted_env() {
+        let env_has_key = std::env::var("QHD_REMOTE_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            && std::env::var("QHD_REMOTE_PRODUCT")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+        if !hosted_active() || !env_has_key {
             return err_json("请先登录千行账号");
         }
         // 旧桌面宿主兼容：宿主已注入档位/密钥，客户端只保存所选档位。
@@ -765,7 +812,7 @@ pub(super) fn remote_balance() -> String {
     let mut cfg = load().unwrap_or_default();
     let wallet = if cfg.access_token.trim().is_empty() && cfg.refresh_token.trim().is_empty() {
         let tok = effective_device_token(&cfg);
-        if tok.is_empty() || !hosted_env() {
+        if tok.is_empty() || !hosted_active() {
             return err_json("请先登录千行账号");
         }
         let base = resolve_api(&cfg);

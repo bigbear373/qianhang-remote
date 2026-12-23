@@ -160,12 +160,7 @@ pub fn start_device_heartbeat() {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         loop {
-            let token = std::env::var("QHD_REMOTE_DEVICE_TOKEN").unwrap_or_default();
-            let token = if token.trim().is_empty() {
-                standalone::device_token()
-            } else {
-                token.trim().to_owned()
-            };
+            let token = standalone::heartbeat_token();
             if !token.is_empty() {
                 let api = std::env::var("QHD_REMOTE_API")
                     .ok()
@@ -406,10 +401,7 @@ pub fn block_relay_without_billing() -> bool {
 
 /// 是否已登录（独立模式本地登录态；旧桌面宿主注入设备令牌也视为已登录）。
 pub fn remote_logged_in() -> bool {
-    let host_token = std::env::var("QHD_REMOTE_DEVICE_TOKEN")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    host_token || standalone::logged_in()
+    standalone::hosted_active() || standalone::logged_in()
 }
 
 /// 未登录或被管理员下线时禁止发起连接。
