@@ -598,6 +598,7 @@ fn env_device_token() -> String {
         return String::new();
     }
     std::env::var("QHD_REMOTE_DEVICE_TOKEN")
+        .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_default()
