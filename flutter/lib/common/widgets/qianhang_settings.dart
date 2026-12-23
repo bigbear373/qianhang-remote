@@ -417,56 +417,57 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
                 padding: EdgeInsets.symmetric(vertical: 6),
                 child: Text('暂无可用档位', style: TextStyle(fontSize: 13, color: qhSub)),
               ),
-            Container(
-              margin: const EdgeInsets.only(top: 2),
-              padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
-              decoration: BoxDecoration(
-                color: qhFieldFill,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text('账户余额', style: TextStyle(fontSize: 11, color: qhSub)),
-                        const SizedBox(height: 2),
-                        Text(
-                          _loadingBalance && _balance.isEmpty
-                              ? '—'
-                              : (_balance.isNotEmpty
-                                  ? '¥$_balance${insufficient ? '（余额不足）' : ''}'
-                                  : '—'),
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            color: insufficient ? qhDanger : qhInk,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => _openUrl('recharge_url', 'https://ai.qianhangdi.com/recharge'),
-                    child: const Text('去充值'),
-                  ),
-                ],
-              ),
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: _busy
-                    ? null
-                    : () => _openUrl('consumption_url', 'https://ai.qianhangdi.com/consumption'),
-                icon: const Icon(Icons.receipt_long_outlined, size: 16),
-                label: const Text('查看计费'),
-              ),
-            ),
           ],
+          const SizedBox(height: 12),
+          Container(
+            margin: const EdgeInsets.only(top: 2),
+            padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+            decoration: BoxDecoration(
+              color: qhFieldFill,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('账户余额', style: TextStyle(fontSize: 11, color: qhSub)),
+                      const SizedBox(height: 2),
+                      Text(
+                        _loadingBalance && _balance.isEmpty
+                            ? '—'
+                            : (_balance.isNotEmpty
+                                ? '¥$_balance${insufficient ? '（余额不足）' : ''}'
+                                : '—'),
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: insufficient ? qhDanger : qhInk,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => _openUrl('recharge_url', 'https://ai.qianhangdi.com/recharge'),
+                  child: const Text('去充值'),
+                ),
+              ],
+            ),
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _busy
+                  ? null
+                  : () => _openUrl('consumption_url', 'https://ai.qianhangdi.com/consumption'),
+              icon: const Icon(Icons.receipt_long_outlined, size: 16),
+              label: const Text('查看计费'),
+            ),
+          ),
         ],
       ),
     );
