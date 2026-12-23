@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use hbb_common::anyhow::Result;
 use hbb_common::config;
+use hbb_common::log;
 use serde_derive::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -42,6 +43,14 @@ struct StandaloneConfig {
     account: String,
     #[serde(default)]
     phone: String,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    block_reason: String,
+    #[serde(default)]
+    warning: Option<Value>,
+    #[serde(default)]
+    last_warning_id: String,
 }
 
 pub(super) struct StoredBroker {
@@ -131,6 +140,52 @@ pub(super) fn device_token() -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn logged_in() -> bool {
+    load()
+        .map(|c| !c.access_token.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub(super) fn is_blocked() -> bool {
+    load().map(|c| c.blocked).unwrap_or(false)
+}
+
+pub(super) fn set_blocked(reason: &str) {
+    let mut cfg = load().unwrap_or_default();
+    if !cfg.blocked || cfg.block_reason != reason {
+        cfg.blocked = true;
+        cfg.block_reason = reason.trim().to_owned();
+        if let Err(e) = save(&cfg) {
+            log::debug!("save blocked state failed: {}", e);
+        }
+    }
+}
+
+pub(super) fn clear_blocked() {
+    let mut cfg = load().unwrap_or_default();
+    if cfg.blocked || !cfg.block_reason.is_empty() {
+        cfg.blocked = false;
+        cfg.block_reason.clear();
+        if let Err(e) = save(&cfg) {
+            log::debug!("clear blocked state failed: {}", e);
+        }
+    }
+}
+
+pub(super) fn last_warning_id() -> String {
+    load().map(|c| c.last_warning_id).unwrap_or_default()
+}
+
+pub(super) fn set_warning(w: &Value) {
+    let mut cfg = load().unwrap_or_default();
+    if cfg.warning.as_ref() != Some(w) {
+        cfg.warning = Some(w.clone());
+        if let Err(e) = save(&cfg) {
+            log::debug!("save warning failed: {}", e);
+        }
+    }
+}
+
 fn resolve_api(cfg: &StandaloneConfig) -> String {
     for raw in [
         std::env::var("QHD_REMOTE_API").unwrap_or_default(),
@@ -142,7 +197,7 @@ fn resolve_api(cfg: &StandaloneConfig) -> String {
             return v;
         }
     }
-    super::DEFAULT_API.trim_end_matches('/').to_owned()
+    super::default_api().trim_end_matches('/').to_owned()
 }
 
 fn ok_json(mut v: Value) -> String {
@@ -384,6 +439,14 @@ fn status_value() -> Value {
         "version": client_version(),
         "platform": std::env::consts::OS,
         "hosted": hosted,
+        "blocked": cfg.blocked,
+        "block_reason": cfg.block_reason,
+        "warning": cfg.warning,
+        "web_base": super::WEB_BASE,
+        "consumption_url": super::WEB_CONSUMPTION_URL,
+        "recharge_url": super::WEB_RECHARGE_URL,
+        "register_url": super::WEB_REGISTER_URL,
+        "release_version": super::RELEASE_VERSION_VALUE,
     })
 }
 
@@ -424,7 +487,12 @@ pub(super) fn remote_login_sms(phone: &str, code: &str) -> String {
         "device_name": device_name(),
         "device_kind": device_kind(),
     });
-    match request("POST", &format!("{}/user/sms/login", base), None, Some(body)) {
+    match request(
+        "POST",
+        &format!("{}/user/sms/login", base),
+        None,
+        Some(body),
+    ) {
         Ok(data) => {
             if let Err(e) = apply_login(&mut cfg, &data, phone) {
                 return err_json(&e);
@@ -507,17 +575,46 @@ pub(super) fn remote_logout() -> String {
     }
 }
 
+fn effective_device_token(cfg: &StandaloneConfig) -> String {
+    if let Ok(v) = std::env::var("QHD_REMOTE_DEVICE_TOKEN") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_owned();
+        }
+    }
+    cfg.device_token.trim().to_owned()
+}
+
+fn hosted_env() -> bool {
+    std::env::var("QHD_REMOTE_MODE_FILE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("QHD_REMOTE_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+}
+
 pub(super) fn remote_tiers() -> String {
     let mut cfg = load().unwrap_or_default();
     if cfg.access_token.trim().is_empty() {
-        return err_json("请先登录千行账号");
+        // 旧桌面宿主兼容模式：用宿主注入的设备令牌读档位。
+        let tok = effective_device_token(&cfg);
+        if tok.is_empty() {
+            return err_json("请先登录千行账号");
+        }
+        let base = resolve_api(&cfg);
+        let url = format!("{}/user/remote/device/tiers", base);
+        return match request("GET", &url, Some(&tok), None) {
+            Ok(data) => {
+                let items = data.get("items").cloned().unwrap_or_else(|| json!([]));
+                ok_json(json!({ "items": items }))
+            }
+            Err(e) => err_json(&e.message),
+        };
     }
     match authed_request(&mut cfg, "GET", "/user/remote/tiers", None) {
         Ok(data) => {
-            let items = data
-                .get("items")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let items = data.get("items").cloned().unwrap_or_else(|| json!([]));
             ok_json(json!({ "items": items }))
         }
         Err(e) => err_json(&e),
@@ -533,7 +630,10 @@ fn key_name() -> String {
     raw.chars().take(40).collect()
 }
 
-fn provision_key(cfg: &mut StandaloneConfig, product_id: i64) -> std::result::Result<String, String> {
+fn provision_key(
+    cfg: &mut StandaloneConfig,
+    product_id: i64,
+) -> std::result::Result<String, String> {
     let name = key_name();
     let list = authed_request(
         cfg,
@@ -602,7 +702,22 @@ pub(super) fn remote_set_mode(
         return err_json("未知的连接模式");
     }
     if cfg.access_token.trim().is_empty() {
-        return err_json("请先登录千行账号");
+        if !hosted_env() {
+            return err_json("请先登录千行账号");
+        }
+        // 旧桌面宿主兼容：宿主已注入档位/密钥，客户端只保存所选档位。
+        if product_public_id.trim().is_empty() {
+            return err_json("请选择中继档位");
+        }
+        cfg.mode = "paid".to_owned();
+        cfg.product_id = product_id;
+        cfg.product_public_id = product_public_id.trim().to_owned();
+        cfg.tier_name = tier_name.trim().to_owned();
+        cfg.max_minutes = max_minutes.clamp(1, 1440);
+        return match save(&cfg) {
+            Ok(_) => ok_json(status_value()),
+            Err(e) => err_json(&format!("保存失败：{}", e)),
+        };
     }
     let public_id = product_public_id.trim();
     if product_id <= 0 || !public_id.starts_with("pa_") {
@@ -625,4 +740,51 @@ pub(super) fn remote_set_mode(
         Ok(_) => ok_json(status_value()),
         Err(e) => err_json(&format!("保存失败：{}", e)),
     }
+}
+
+pub(super) fn remote_ack_warning(id: &str) -> String {
+    let id = id.trim();
+    let mut cfg = load().unwrap_or_default();
+    let tok = effective_device_token(&cfg);
+    if !tok.is_empty() && !id.is_empty() {
+        let base = resolve_api(&cfg);
+        let url = format!("{}/user/remote/device/warnings/{}/ack", base, id);
+        let _ = request("POST", &url, Some(&tok), None);
+    }
+    if !id.is_empty() {
+        cfg.last_warning_id = id.to_owned();
+    }
+    cfg.warning = None;
+    match save(&cfg) {
+        Ok(_) => ok_json(json!({})),
+        Err(e) => err_json(&format!("保存失败：{}", e)),
+    }
+}
+
+pub(super) fn remote_balance() -> String {
+    let mut cfg = load().unwrap_or_default();
+    let wallet = if cfg.access_token.trim().is_empty() && cfg.refresh_token.trim().is_empty() {
+        let tok = effective_device_token(&cfg);
+        if tok.is_empty() || !hosted_env() {
+            return err_json("请先登录千行账号");
+        }
+        let base = resolve_api(&cfg);
+        let url = format!("{}/user/remote/device/wallet", base);
+        match request("GET", &url, Some(&tok), None) {
+            Ok(v) => v,
+            Err(e) => return err_json(&e.message),
+        }
+    } else {
+        match authed_request(&mut cfg, "GET", "/user/wallet", None) {
+            Ok(v) => v,
+            Err(e) => return err_json(&e),
+        }
+    };
+    ok_json(json!({
+        "balance": wallet.get("balance").cloned().unwrap_or_else(|| json!("0")),
+        "gift_balance": wallet.get("gift_balance").cloned().unwrap_or_else(|| json!("0")),
+        "frozen": wallet.get("frozen").cloned().unwrap_or_else(|| json!("0")),
+        "recharge_url": super::WEB_RECHARGE_URL,
+        "consumption_url": super::WEB_CONSUMPTION_URL,
+    }))
 }

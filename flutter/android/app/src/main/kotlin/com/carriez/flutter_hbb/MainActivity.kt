@@ -28,6 +28,8 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
@@ -315,6 +317,31 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     } ?: let {
                         result.success(false)
+                    }
+                }
+                "qhdInstallApk" -> {
+                    val path = call.argument<String>("path")
+                    val apk = if (path.isNullOrBlank()) null else File(path)
+                    if (apk == null || !apk.exists()) {
+                        result.error("not_found", "安装包不存在", null)
+                        return@setMethodCallHandler
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                        try {
+                            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                        } catch (_: Exception) {}
+                        result.error("need_permission", "请允许安装未知来源应用后重试", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+                        val intent = Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(uri, "application/vnd.android.package-archive")
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("install_failed", e.message ?: "无法打开安装器", null)
                     }
                 }
                 "check_permission" -> {

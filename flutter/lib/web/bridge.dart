@@ -1275,6 +1275,32 @@ class RustdeskImpl {
     return '{"ok":false,"error":"not supported"}';
   }
 
+  Future<String> qhRemoteAckWarning({required String id, dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteBalance({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteCheckUpdate({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteDownloadUpdate({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  Future<String> qhRemoteInstallUpdate({dynamic hint}) async {
+    return '{"ok":false,"error":"not supported"}';
+  }
+
+  String qhRemoteUpdateStatus({dynamic hint}) {
+    return '{"ok":true,"stage":"idle","percent":0,"current":"","latest":"","has_update":false,"path":""}';
+  }
+
+  Future<void> qhRemoteQuit({dynamic hint}) async {}
+
   Future<String> qhRemoteLogout({dynamic hint}) async {
     return '{"ok":false,"error":"not supported"}';
   }

@@ -30,37 +30,69 @@ const OPTION_MAX_MINUTES: &str = "qhd-remote-max-minutes";
 /// 计费接口（MCP）单次请求超时；重连/切换网络时偏紧的 8 秒容易误判失败。
 const MCP_TIMEOUT: Duration = Duration::from_secs(12);
 
-const DEFAULT_API: &str = match option_env!("QHD_API_SERVER") {
-    Some(v) => v,
-    None => "https://ai.qianhangdi.com",
-};
+/// 平台内置服务器配置（加密存储，运行期还原并锁定，避免用户改配置/换公共服务器绕过计费）。
+const CFG_MASK: &[u8] = &[
+    0x5A, 0xA5, 0x3C, 0xC3, 0x7E, 0xE7, 0x19, 0x91, 0x2D, 0xD2, 0x4B, 0xB4, 0x66, 0x99, 0xF0, 0x0F,
+];
+const ENC_SERVER: &[u8] = &[
+    0x3b, 0xcc, 0x12, 0xb2, 0x17, 0x86, 0x77, 0xf9, 0x4c, 0xbc, 0x2c, 0xd0, 0x0f, 0xb7, 0x93, 0x60,
+    0x37,
+];
+const ENC_RELAY: &[u8] = &[
+    0x3b, 0xcc, 0x12, 0xb2, 0x17, 0x86, 0x77, 0xf9, 0x4c, 0xbc, 0x2c, 0xd0, 0x0f, 0xb7, 0x93, 0x60,
+    0x37, 0x9f, 0x0e, 0xf2, 0x4f, 0xd6, 0x2e,
+];
+const ENC_KEY: &[u8] = &[
+    0x2e, 0x97, 0x6a, 0xb4, 0x3f, 0xbf, 0x71, 0xc1, 0x1e, 0xba, 0x1b, 0xf9, 0x16, 0xda, 0x9b, 0x62,
+    0x36, 0xd0, 0x5b, 0xb5, 0x09, 0xd7, 0x55, 0xf6, 0x79, 0x98, 0x39, 0x8c, 0x1e, 0xf8, 0xba, 0x58,
+    0x1d, 0xed, 0x5e, 0xab, 0x0b, 0xb7, 0x58, 0xa3, 0x06, 0x98, 0x06, 0x89,
+];
+const ENC_API: &[u8] = &[
+    0x32, 0xd1, 0x48, 0xb3, 0x0d, 0xdd, 0x36, 0xbe, 0x4c, 0xbb, 0x65, 0xc5, 0x0f, 0xf8, 0x9e, 0x67,
+    0x3b, 0xcb, 0x5b, 0xa7, 0x17, 0xc9, 0x7a, 0xfe, 0x40,
+];
 
-/// 没有 exe 同目录 `qianhang.json` 的平台（macOS 应用包、Android 等）使用的平台默认服务器。
-const DEFAULT_SERVER: &str = "ai.qianhangdi.com";
-const DEFAULT_RELAY: &str = "ai.qianhangdi.com:21117";
-const DEFAULT_KEY: &str = "t2VwAXhP3hPMpCkmlugvw0LgTJr8xaJWGHbhuPA2+JM=";
+fn decode_cfg(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b ^ CFG_MASK[i % CFG_MASK.len()]) as char)
+        .collect()
+}
 
-/// 跨平台客户端发布版本（无 `version.txt` 的平台用它上报设备版本）。
-const RELEASE_VERSION: &str = "1.1.0";
+pub(crate) fn default_server() -> String {
+    decode_cfg(ENC_SERVER)
+}
+pub(crate) fn default_relay() -> String {
+    decode_cfg(ENC_RELAY)
+}
+pub(crate) fn default_key() -> String {
+    decode_cfg(ENC_KEY)
+}
+pub(crate) fn default_api() -> String {
+    decode_cfg(ENC_API)
+}
+
+/// 平台网页地址（查看计费 / 充值 / 注册）。
+pub const WEB_BASE: &str = "https://ai.qianhangdi.com";
+pub const WEB_CONSUMPTION_URL: &str = "https://ai.qianhangdi.com/consumption";
+pub const WEB_RECHARGE_URL: &str = "https://ai.qianhangdi.com/recharge";
+pub const WEB_REGISTER_URL: &str = "https://ai.qianhangdi.com/register";
+
+/// 跨平台客户端发布版本（无 `version.txt` 的平台用它上报设备版本 / 更新比对）。
+const RELEASE_VERSION: &str = "1.2.0";
+pub(crate) const RELEASE_VERSION_VALUE: &str = RELEASE_VERSION;
 
 #[path = "qianhang_standalone.rs"]
 mod standalone;
+#[path = "qianhang_update.rs"]
+mod update;
 
 pub const APP_NAME: &str = "千行远程";
 
-fn set_default(key: &str, value: Option<String>) {
-    let Some(value) = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
-        return;
-    };
-    config::DEFAULT_SETTINGS
-        .write()
-        .unwrap()
-        .entry(key.to_owned())
-        .or_insert(value);
-}
-
 /// 读取 exe 同目录的 `qianhang.json`（应用包 `client/` 里带一份）。
-/// 字段：server / relay / key / api。这样客户端构建一次即可换环境，不需要重编。
+/// 保留用于兼容旧包/环境探测，但服务器配置不再允许被它覆盖。
+#[allow(dead_code)]
 fn qianhang_json() -> Option<Value> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.parent()?.join("qianhang.json");
@@ -68,53 +100,42 @@ fn qianhang_json() -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
-fn json_str(cfg: &Option<Value>, key: &str) -> Option<String> {
-    cfg.as_ref()
-        .and_then(|v| v.get(key))
-        .and_then(|v| v.as_str())
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-/// 在 load_custom_client 之后调用：锁定品牌名，并补默认服务器。
-///
-/// 优先级：exe 同目录 `qianhang.json` → 构建期环境变量 → 保持 RustDesk 默认。
-/// 默认值只写入 DEFAULT_SETTINGS（优先级低于用户已保存配置），
-/// 不覆盖用户手动改过的服务器；后续版本可改为 OVERWRITE_SETTINGS 强制锁定。
+/// 在 load_custom_client 之后调用：锁定品牌名、内置服务器配置与隐藏项。
 pub fn apply_defaults() {
     *config::APP_NAME.write().unwrap() = APP_NAME.to_owned();
-    // 千行远程是应用内便携分发的客户端，不提供 RustDesk 的系统安装/服务安装；
-    // 隐藏主界面「未安装版本/UAC」横幅和安装入口，避免误导用户。
-    config::HARD_SETTINGS
-        .write()
-        .unwrap()
-        .entry("disable-installation".to_owned())
-        .or_insert_with(|| "Y".to_owned());
-    // 账号登录/通讯录尚未对接平台（/api/login-options 未实现），
-    // 隐藏客户端自带的登录/账号入口，避免用户点击后看到解析错误。
-    config::HARD_SETTINGS
-        .write()
-        .unwrap()
-        .entry("disable-account".to_owned())
-        .or_insert_with(|| "Y".to_owned());
-    let cfg = qianhang_json();
-    let server = json_str(&cfg, "server")
-        .or_else(|| option_env!("QHD_REMOTE_SERVER").map(str::to_owned))
-        .or_else(|| Some(DEFAULT_SERVER.to_owned()));
-    let relay = json_str(&cfg, "relay")
-        .or_else(|| option_env!("QHD_RELAY_SERVER").map(str::to_owned))
-        .or_else(|| Some(DEFAULT_RELAY.to_owned()));
-    let key = json_str(&cfg, "key")
-        .or_else(|| option_env!("QHD_REMOTE_KEY").map(str::to_owned))
-        .or_else(|| Some(DEFAULT_KEY.to_owned()));
-    let api = json_str(&cfg, "api")
-        .or_else(|| option_env!("QHD_API_SERVER").map(str::to_owned))
-        .or_else(|| Some(DEFAULT_API.to_owned()));
-    set_default("custom-rendezvous-server", server);
-    set_default("relay-server", relay);
-    set_default("key", key);
-    set_default("api-server", api.clone());
-    set_default(OPTION_API, api);
+    {
+        let mut hard = config::HARD_SETTINGS.write().unwrap();
+        // 千行远程是应用内便携分发的客户端，不提供 RustDesk 的系统安装/服务安装；
+        // 隐藏主界面「未安装版本/UAC」横幅和安装入口，避免误导用户。
+        hard.entry("disable-installation".to_owned())
+            .or_insert_with(|| "Y".to_owned());
+        // 账号登录/通讯录尚未对接平台（/api/login-options 未实现），
+        // 隐藏客户端自带的登录/账号入口，避免用户点击后看到解析错误。
+        hard.entry("disable-account".to_owned())
+            .or_insert_with(|| "Y".to_owned());
+    }
+    // 隐藏服务器/网络/代理/WebSocket 配置入口，只保留 ID 显示。
+    {
+        let mut builtin = config::BUILTIN_SETTINGS.write().unwrap();
+        for k in [
+            "hide-server-settings",
+            "hide-network-settings",
+            "hide-proxy-settings",
+            "hide-websocket-settings",
+        ] {
+            builtin.insert(k.to_owned(), "Y".to_owned());
+        }
+    }
+    // 内置服务器配置强制写入 OVERWRITE_SETTINGS（优先于用户配置并禁止改写，防恶意替换/绕过计费）。
+    {
+        let api = default_api();
+        let mut ow = config::OVERWRITE_SETTINGS.write().unwrap();
+        ow.insert("custom-rendezvous-server".to_owned(), default_server());
+        ow.insert("relay-server".to_owned(), default_relay());
+        ow.insert("key".to_owned(), default_key());
+        ow.insert("api-server".to_owned(), api.clone());
+        ow.insert(OPTION_API.to_owned(), api);
+    }
     // 开源 hbbs 只通过 UDP 21116 管理在线注册（TCP 上 RegisterPk 返回 NOT_SUPPORT），
     // 保持上游默认的 UDP 注册，不要设置 disable-udp。
     start_device_heartbeat();
@@ -153,7 +174,7 @@ pub fn start_device_heartbeat() {
                     .unwrap_or_else(|| {
                         let v = config::Config::get_option("api-server").trim().to_owned();
                         if v.is_empty() {
-                            DEFAULT_API.to_owned()
+                            default_api()
                         } else {
                             v
                         }
@@ -171,16 +192,51 @@ pub fn start_device_heartbeat() {
                     .to_string();
                     match crate::post_request_sync(url, body, &header) {
                         Ok(text) => {
-                            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                                let name = v
-                                    .get("data")
-                                    .unwrap_or(&v)
+                            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                            let ok = v.get("ok").and_then(Value::as_bool);
+                            if ok == Some(false) {
+                                let msg = v
+                                    .get("error")
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                if msg.contains("下线")
+                                    || msg.contains("停用")
+                                    || msg.contains("封禁")
+                                {
+                                    standalone::set_blocked(&msg);
+                                    *ACCOUNT_NAME.write().unwrap() = String::new();
+                                } else {
+                                    log::debug!("device heartbeat rejected: {}", msg);
+                                }
+                            } else {
+                                standalone::clear_blocked();
+                                let data = v.get("data").unwrap_or(&v);
+                                let name = data
                                     .get("account")
                                     .and_then(|a| a.get("nickname"))
                                     .and_then(|n| n.as_str())
                                     .unwrap_or("");
                                 if !name.is_empty() {
                                     *ACCOUNT_NAME.write().unwrap() = name.to_owned();
+                                }
+                                if let Some(w) = data
+                                    .get("warnings")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                {
+                                    let wid = w
+                                        .get("id")
+                                        .and_then(Value::as_i64)
+                                        .map(|n| n.to_string())
+                                        .or_else(|| {
+                                            w.get("id").and_then(Value::as_str).map(str::to_owned)
+                                        })
+                                        .unwrap_or_default();
+                                    if !wid.is_empty() && standalone::last_warning_id() != wid {
+                                        standalone::set_warning(w);
+                                    }
                                 }
                             }
                         }
@@ -234,48 +290,57 @@ fn broker_config() -> Option<BrokerConfig> {
         .unwrap_or_default()
         .trim()
         .to_owned();
-    // 独立模式（非 Windows 端）没有宿主注入，从本地配置读付费档位与密钥。
-    #[cfg(not(target_os = "windows"))]
-    let stored = if env_product.is_empty() || env_key.is_empty() {
+    // 独立模式（各平台通用，含 Windows 客户端内登录）：已登录独立模式时优先本地档位/密钥；
+    // 未登录独立模式时兼容旧桌面宿主的环境变量注入（env 优先）。
+    let stored = if standalone::logged_in() || env_product.is_empty() || env_key.is_empty() {
         standalone::paid_broker()
     } else {
         None
     };
-    #[cfg(target_os = "windows")]
-    let stored: Option<standalone::StoredBroker> = None;
-    let api = if !env_api.is_empty() {
-        env_api
-    } else if let Some(s) = stored.as_ref().map(|s| s.api.as_str()).filter(|s| !s.is_empty()) {
+    let api = if let Some(s) = stored
+        .as_ref()
+        .map(|s| s.api.as_str())
+        .filter(|s| !s.is_empty())
+    {
         s.to_owned()
+    } else if !env_api.is_empty() {
+        env_api
     } else {
-        DEFAULT_API.to_owned()
+        default_api()
     };
-    let product = if !env_product.is_empty() {
+    let product = if let Some(p) = stored
+        .as_ref()
+        .map(|s| s.product.clone())
+        .filter(|p| !p.is_empty())
+    {
+        p
+    } else {
         env_product
-    } else {
-        stored.as_ref().map(|s| s.product.clone()).unwrap_or_default()
     };
-    let key = if !env_key.is_empty() {
-        env_key
+    let key = if let Some(k) = stored
+        .as_ref()
+        .map(|s| s.key.clone())
+        .filter(|k| !k.is_empty())
+    {
+        k
     } else {
-        stored.as_ref().map(|s| s.key.clone()).unwrap_or_default()
+        env_key
     };
     if product.is_empty() || key.is_empty() {
         return None;
     }
-    let max_minutes_raw = if !env_max.is_empty() {
+    let max_minutes_raw = if let Some(s) = stored.as_ref() {
+        s.max_minutes.to_string()
+    } else if !env_max.is_empty() {
         env_max
     } else {
-        stored
-            .as_ref()
-            .map(|s| s.max_minutes.to_string())
-            .unwrap_or_default()
+        String::new()
     };
     let max_minutes = max_minutes_raw.parse::<u32>().unwrap_or(60).clamp(1, 1440);
-    let app_id = if !env_app_id.is_empty() {
-        env_app_id
+    let app_id = if let Some(s) = stored {
+        s.app_id
     } else {
-        stored.map(|s| s.app_id).unwrap_or_default()
+        env_app_id
     };
     Some(BrokerConfig {
         api,
@@ -310,20 +375,19 @@ fn host_mode_file() -> Option<String> {
     }
 }
 
-/// 当前选择的模式：宿主模式文件优先；非 Windows 端没有宿主，回落到独立模式配置
+/// 当前选择的模式：宿主模式文件优先（旧桌面宿主兼容），否则回落独立模式配置
 /// （配置不存在时返回 None，按宿主注入的配置/默认免费判断）。
 pub fn host_mode() -> Option<String> {
+    // 客户端内已登录：以客户端里选的模式为准；未登录时沿用旧宿主 remote-mode.json。
+    if standalone::logged_in() {
+        if let Some(mode) = standalone::stored_mode() {
+            return Some(mode);
+        }
+    }
     if let Some(mode) = host_mode_file() {
         return Some(mode);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        return standalone::stored_mode();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        None
-    }
+    standalone::stored_mode()
 }
 
 /// 是否配置了中继计费；未配置时保持现有直连/中继行为（开发/自建场景）。
@@ -338,6 +402,19 @@ pub fn broker_enabled() -> bool {
 /// 免费模式（没有中继计费配置）不允许静默回退中继，避免不扣费使用中继。
 pub fn block_relay_without_billing() -> bool {
     !broker_enabled()
+}
+
+/// 是否已登录（独立模式本地登录态；旧桌面宿主注入设备令牌也视为已登录）。
+pub fn remote_logged_in() -> bool {
+    let host_token = std::env::var("QHD_REMOTE_DEVICE_TOKEN")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    host_token || standalone::logged_in()
+}
+
+/// 未登录或被管理员下线时禁止发起连接。
+pub fn remote_can_connect() -> bool {
+    remote_logged_in() && !standalone::is_blocked()
 }
 
 /// 独立模式（非 Windows 端设置页）的账号/模式/档位操作，返回 JSON 字符串。
@@ -384,6 +461,34 @@ pub fn remote_set_mode(
     standalone::remote_set_mode(mode, product_id, product_public_id, tier_name, max_minutes)
 }
 
+pub fn remote_ack_warning(id: &str) -> String {
+    standalone::remote_ack_warning(id)
+}
+
+pub fn remote_balance() -> String {
+    standalone::remote_balance()
+}
+
+pub fn remote_check_update() -> String {
+    update::check_update()
+}
+
+pub fn remote_download_update() -> String {
+    update::start_download()
+}
+
+pub fn remote_install_update() -> String {
+    update::start_install()
+}
+
+pub fn remote_update_status() -> String {
+    update::status()
+}
+
+pub fn remote_quit() {
+    update::quit_app()
+}
+
 /// 免费模式直连失败时给用户的提示（带原因，指向中继付费）。
 pub fn no_relay_hint(reason: &str) -> String {
     format!(
@@ -404,7 +509,8 @@ pub fn relay_error_hint(raw: &str) -> String {
     if raw.contains("会话已结束") || raw.contains("未找到") || lower.contains(" 404") {
         return "会话已失效，请重新连接".to_owned();
     }
-    if raw.contains("未上架") || raw.contains("档位") || raw.contains("未配置中继节点") {
+    if raw.contains("未上架") || raw.contains("档位") || raw.contains("未配置中继节点")
+    {
         return format!("中继档位配置异常：{raw}，请返回千行远程应用重新选择档位");
     }
     if lower.contains("401")
@@ -693,9 +799,7 @@ async fn mcp_call(cfg: &BrokerConfig, name: &str, arguments: Value) -> Result<Va
         "method": "tools/call",
         "params": { "name": name, "arguments": arguments }
     });
-    let client = reqwest::Client::builder()
-        .timeout(MCP_TIMEOUT)
-        .build()?;
+    let client = reqwest::Client::builder().timeout(MCP_TIMEOUT).build()?;
     let resp = client
         .post(&url)
         .bearer_auth(&cfg.key)
@@ -890,10 +994,7 @@ mod tests {
     async fn prepare_error_exposes_server_message() {
         let _guard = lock_env();
         let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"同时最多 2 个远程会话","data":{"code":40901,"http_status":409}}}"#;
-        let (url, _captured, handle) = spawn_mock(vec![MockReply {
-            body,
-            delay_ms: 0,
-        }]);
+        let (url, _captured, handle) = spawn_mock(vec![MockReply { body, delay_ms: 0 }]);
         let _env = broker_env(&url);
         let err = RelaySession::prepare("peer-1")
             .await
@@ -915,10 +1016,7 @@ mod tests {
                 body: OK_PREPARE,
                 delay_ms: 0,
             },
-            MockReply {
-                body,
-                delay_ms: 0,
-            },
+            MockReply { body, delay_ms: 0 },
         ]);
         let _env = broker_env(&url);
         let session = RelaySession::prepare("peer-1")
@@ -931,7 +1029,11 @@ mod tests {
         assert!(msg.contains("可用余额不足"), "{msg}");
         let reqs = captured.lock().unwrap().clone();
         assert_eq!(reqs.len(), 2);
-        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(
+            reqs[1].contains(r#""name":"relay.activate""#),
+            "{}",
+            reqs[1]
+        );
         assert!(reqs[1].contains(r#""session_id":"rs_test""#), "{}", reqs[1]);
         handle.join().unwrap();
     }
@@ -964,7 +1066,11 @@ mod tests {
         session.stop().await.expect("stop");
         let reqs = captured.lock().unwrap().clone();
         assert_eq!(reqs.len(), 3);
-        assert!(reqs[1].contains(r#""name":"relay.activate""#), "{}", reqs[1]);
+        assert!(
+            reqs[1].contains(r#""name":"relay.activate""#),
+            "{}",
+            reqs[1]
+        );
         assert!(reqs[2].contains(r#""name":"relay.stop""#), "{}", reqs[2]);
         assert!(reqs[2].contains(r#""session_id":"rs_test""#), "{}", reqs[2]);
         assert!(reqs[2].contains(r#""duration_seconds":"#), "{}", reqs[2]);
@@ -1022,8 +1128,10 @@ mod tests {
 
     #[test]
     fn relay_error_hint_classifies_failures() {
-        assert!(relay_error_hint("relay.prepare 失败：同时最多 2 个远程会话")
-            .contains("同时最多 2 个远程会话"));
+        assert!(
+            relay_error_hint("relay.prepare 失败：同时最多 2 个远程会话")
+                .contains("同时最多 2 个远程会话")
+        );
         let balance =
             relay_error_hint("relay.prepare 失败：可用余额不足：需要 14400000µ¥，可用 1000000µ¥");
         assert!(balance.contains("余额不足"), "{balance}");
@@ -1031,12 +1139,14 @@ mod tests {
             relay_error_hint("relay.activate 失败：会话已结束，不能激活"),
             "会话已失效，请重新连接"
         );
-        assert!(relay_error_hint(
-            "error sending request for url (http://x): operation timed out"
-        )
-        .contains("暂时不可用"));
-        assert!(relay_error_hint("relay.prepare 失败：远程中继服务异常，请稍后重试")
-            .contains("暂时不可用"));
+        assert!(
+            relay_error_hint("error sending request for url (http://x): operation timed out")
+                .contains("暂时不可用")
+        );
+        assert!(
+            relay_error_hint("relay.prepare 失败：远程中继服务异常，请稍后重试")
+                .contains("暂时不可用")
+        );
         assert!(relay_error_hint("MCP 响应不是 JSON（401 Unauthorized）：x").contains("授权"));
         assert!(relay_error_hint("relay.stop 失败：别的问题").contains("别的问题"));
     }
@@ -1073,7 +1183,10 @@ mod tests {
         assert!(err.to_string().contains("Internal error"), "{err}");
         let file = pending_path();
         let raw = std::fs::read_to_string(&file).expect("应写入 pending 文件");
-        assert!(raw.contains("\"cancel\"") && raw.contains("rs_test"), "{raw}");
+        assert!(
+            raw.contains("\"cancel\"") && raw.contains("rs_test"),
+            "{raw}"
+        );
 
         let next = RelaySession::prepare("peer-2")
             .await
@@ -1122,8 +1235,14 @@ mod tests {
         let _env = EnvGuard::set(&[
             ("QHD_REMOTE_PRODUCT", "pa_test"),
             ("QHD_REMOTE_API_KEY", "qhdok_1.secret"),
-            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
-            ("QHD_REMOTE_STANDALONE_FILE", "Z:/definitely-not-exist/qhd-remote.json"),
+            (
+                "QHD_REMOTE_MODE_FILE",
+                "Z:/definitely-not-exist/remote-mode.json",
+            ),
+            (
+                "QHD_REMOTE_STANDALONE_FILE",
+                "Z:/definitely-not-exist/qhd-remote.json",
+            ),
         ]);
         assert_eq!(host_mode(), None);
         assert!(broker_enabled());
@@ -1154,7 +1273,10 @@ mod tests {
         .unwrap();
         let _env = EnvGuard::set(&[
             ("QHD_REMOTE_STANDALONE_FILE", file.to_str().unwrap()),
-            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+            (
+                "QHD_REMOTE_MODE_FILE",
+                "Z:/definitely-not-exist/remote-mode.json",
+            ),
         ]);
         assert_eq!(host_mode().as_deref(), Some("paid"));
         assert!(broker_enabled());
@@ -1185,7 +1307,10 @@ mod tests {
         let file = standalone_temp_file("free");
         let _env = EnvGuard::set(&[
             ("QHD_REMOTE_STANDALONE_FILE", file.to_str().unwrap()),
-            ("QHD_REMOTE_MODE_FILE", "Z:/definitely-not-exist/remote-mode.json"),
+            (
+                "QHD_REMOTE_MODE_FILE",
+                "Z:/definitely-not-exist/remote-mode.json",
+            ),
         ]);
         let out = remote_set_mode("free", 3, "pa_x", "高清", 30);
         let v: Value = serde_json::from_str(&out).unwrap();

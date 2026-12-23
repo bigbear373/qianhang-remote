@@ -387,6 +387,9 @@ impl Client {
         ),
         (i32, String),
     )> {
+        if !cfg!(test) && !crate::qianhang::remote_can_connect() {
+            bail!("请先登录千行远程账号");
+        }
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);

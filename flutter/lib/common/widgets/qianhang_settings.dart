@@ -3,8 +3,11 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
+
+import 'qianhang_update.dart';
 
 /// 移动端设置入口页面（macOS 桌面设置页直接内嵌 [QianHangRemoteSettings]）。
 class QianHangRemotePage extends StatelessWidget {
@@ -21,7 +24,10 @@ class QianHangRemotePage extends StatelessWidget {
 
 /// 独立模式（无桌面宿主端）：账号登录、通道模式与档位选择。
 class QianHangRemoteSettings extends StatefulWidget {
-  const QianHangRemoteSettings({Key? key}) : super(key: key);
+  const QianHangRemoteSettings({Key? key, this.loginOnly = false}) : super(key: key);
+
+  /// 登录闸门模式：只显示账号登录表单（未登录/被下线时占满整页）。
+  final bool loginOnly;
 
   @override
   State<QianHangRemoteSettings> createState() => _QianHangRemoteSettingsState();
@@ -38,6 +44,29 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
   String _captchaSvg = '';
   int _countdown = 0;
   Timer? _timer;
+  String _balance = '';
+
+  bool _checkingUpdate = false;
+
+  Future<void> _checkUpdate() async {
+    setState(() => _checkingUpdate = true);
+    final res = await qhCheckRemoteUpdate();
+    if (!mounted) return;
+    setState(() => _checkingUpdate = false);
+    if (res['ok'] != true) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text((res['error'] ?? '检查更新失败').toString())),
+      );
+      return;
+    }
+    if (res['has_update'] == true) {
+      await showQianHangUpdateDialog(context, res);
+    } else {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('当前已是最新版本')),
+      );
+    }
+  }
 
   final _phoneCtrl = TextEditingController();
   final _codeCtrl = TextEditingController();
@@ -50,7 +79,35 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
     super.initState();
     _reloadStatus();
     _loadTiersIfLoggedIn();
+    if (_loggedIn) {
+      _loadBalance();
+    }
   }
+
+  Future<void> _loadBalance() async {
+    if (!_loggedIn) return;
+    try {
+      final raw = await bind.qhRemoteBalance();
+      final v = jsonDecode(raw);
+      if (v is Map<String, dynamic> && v['ok'] == true) {
+        double parse(dynamic x) => double.tryParse(x?.toString() ?? '') ?? 0;
+        final available = parse(v['balance']) + parse(v['gift_balance']) - parse(v['frozen']);
+        if (mounted) {
+          setState(() => _balance = available.toStringAsFixed(2));
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _openUrl(String key, String fallback) async {
+    final url = (_status[key] ?? '').toString().trim();
+    try {
+      await launchUrlString(url.isNotEmpty ? url : fallback, mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
+  Future<void> _openRegister() =>
+      _openUrl('register_url', 'https://ai.qianhangdi.com/register');
 
   @override
   void dispose() {
@@ -178,6 +235,7 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
     final v = await _call(() => bind.qhRemoteLoginSms(phone: phone, code: code));
     if (v == null) return;
     _codeCtrl.clear();
+    _loadBalance();
     await _loadTiersIfLoggedIn();
   }
 
@@ -217,6 +275,7 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
     if (_needCaptcha && mounted) {
       setState(() => _needCaptcha = false);
     }
+    _loadBalance();
     await _loadTiersIfLoggedIn();
   }
 
@@ -242,6 +301,7 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
     if (v != null && mounted) {
       setState(() {
         _tiers = [];
+        _balance = '';
         _countdown = 0;
         _timer?.cancel();
       });
@@ -370,12 +430,18 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
             child: const Text('登录'),
           ),
         ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            onPressed: _busy ? null : () => setState(() => _usePassword = true),
-            child: const Text('账号密码登录'),
-          ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            TextButton(
+              onPressed: _busy ? null : _openRegister,
+              child: const Text('注册'),
+            ),
+            TextButton(
+              onPressed: _busy ? null : () => setState(() => _usePassword = true),
+              child: const Text('账号密码登录'),
+            ),
+          ],
         ),
       ],
     );
@@ -426,12 +492,18 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
             child: const Text('登录'),
           ),
         ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            onPressed: _busy ? null : () => setState(() => _usePassword = false),
-            child: const Text('短信验证码登录'),
-          ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            TextButton(
+              onPressed: _busy ? null : _openRegister,
+              child: const Text('注册'),
+            ),
+            TextButton(
+              onPressed: _busy ? null : () => setState(() => _usePassword = false),
+              child: const Text('短信验证码登录'),
+            ),
+          ],
         ),
       ],
     );
@@ -486,7 +558,25 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
             subtitle: const Text('仅控制端计费'),
             contentPadding: EdgeInsets.zero,
           ),
-          if (_mode == 'paid') ..._tiers.map(_tierTile),
+          if (_mode == 'paid') ...[
+            ..._tiers.map(_tierTile),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(_balance.isNotEmpty ? '余额 ¥$_balance' : '余额 —'),
+                  ),
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => _openUrl('recharge_url', 'https://ai.qianhangdi.com/recharge'),
+                    child: const Text('去充值'),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -495,6 +585,27 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
   @override
   Widget build(BuildContext context) {
     final version = (_status['version'] ?? '').toString();
+    if (widget.loginOnly) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: ListView(
+            padding: const EdgeInsets.all(24),
+            children: [
+              if (_error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    _error,
+                    style: TextStyle(color: Theme.of(context).colorScheme.error),
+                  ),
+                ),
+              _buildAccount(),
+            ],
+          ),
+        ),
+      );
+    }
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 720),
@@ -514,15 +625,32 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
             const SizedBox(height: 16),
             _sectionTitle('连接通道'),
             _buildMode(),
-            if (version.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('版本'),
-                trailing: Text(version),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: _busy
+                    ? null
+                    : () => _openUrl('consumption_url', 'https://ai.qianhangdi.com/consumption'),
+                child: const Text('查看计费'),
               ),
-            ],
+            ),
+            const SizedBox(height: 16),
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('版本'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (version.isNotEmpty) Text(version),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: _checkingUpdate ? null : _checkUpdate,
+                    child: Text(_checkingUpdate ? '检查中…' : '检查更新'),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),

@@ -1854,6 +1854,34 @@ pub fn qh_remote_status() -> SyncReturn<String> {
     SyncReturn(crate::qianhang::remote_status())
 }
 
+pub fn qh_remote_ack_warning(id: String) -> String {
+    crate::qianhang::remote_ack_warning(&id)
+}
+
+pub fn qh_remote_balance() -> String {
+    crate::qianhang::remote_balance()
+}
+
+pub fn qh_remote_check_update() -> String {
+    crate::qianhang::remote_check_update()
+}
+
+pub fn qh_remote_download_update() -> String {
+    crate::qianhang::remote_download_update()
+}
+
+pub fn qh_remote_install_update() -> String {
+    crate::qianhang::remote_install_update()
+}
+
+pub fn qh_remote_update_status() -> SyncReturn<String> {
+    SyncReturn(crate::qianhang::remote_update_status())
+}
+
+pub fn qh_remote_quit() {
+    crate::qianhang::remote_quit()
+}
+
 pub fn qh_remote_send_sms(phone: String) -> String {
     crate::qianhang::remote_send_sms(&phone)
 }
