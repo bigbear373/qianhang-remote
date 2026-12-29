@@ -386,7 +386,7 @@ class QhChoicePair extends StatelessWidget {
     Key? key,
     required this.first,
     required this.second,
-    this.breakpoint = 340,
+    this.breakpoint = 380,
   }) : super(key: key);
 
   final Widget first;
