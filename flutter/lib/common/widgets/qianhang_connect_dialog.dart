@@ -295,30 +295,23 @@ class _QianHangConnectDialogState extends State<_QianHangConnectDialog> {
                 style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: qhInk),
               ),
               const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: QhSelectCard(
-                      selected: freeSelected,
-                      enabled: !_busy,
-                      leading: Icon(Icons.link, size: 20, color: freeSelected ? qhAccent : qhSub),
-                      title: '免费 P2P',
-                      subtitle: '直连免费',
-                      onTap: () => setState(() => _mode = 'free'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: QhSelectCard(
-                      selected: paidSelected,
-                      enabled: !_busy && _loggedIn,
-                      leading: Icon(Icons.bolt, size: 20, color: paidSelected ? qhAccent : qhSub),
-                      title: '中继付费',
-                      subtitle: '仅控制端计费',
-                      onTap: () => setState(() => _mode = 'paid'),
-                    ),
-                  ),
-                ],
+              QhChoicePair(
+                first: QhSelectCard(
+                  selected: freeSelected,
+                  enabled: !_busy,
+                  leading: Icon(Icons.link, size: 20, color: freeSelected ? qhAccent : qhSub),
+                  title: '免费 P2P',
+                  subtitle: '直连免费',
+                  onTap: () => setState(() => _mode = 'free'),
+                ),
+                second: QhSelectCard(
+                  selected: paidSelected,
+                  enabled: !_busy && _loggedIn,
+                  leading: Icon(Icons.bolt, size: 20, color: paidSelected ? qhAccent : qhSub),
+                  title: '中继付费',
+                  subtitle: '仅控制端计费',
+                  onTap: () => setState(() => _mode = 'paid'),
+                ),
               ),
               if (_mode == 'paid') _paidSection(),
               if (_error.isNotEmpty) QhErrorBox(message: _error, margin: const EdgeInsets.only(top: 12)),

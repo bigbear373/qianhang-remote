@@ -80,7 +80,7 @@ pub const WEB_RECHARGE_URL: &str = "https://ai.qianhangdi.com/recharge";
 pub const WEB_REGISTER_URL: &str = "https://ai.qianhangdi.com/register";
 
 /// 跨平台客户端发布版本（无 `version.txt` 的平台用它上报设备版本 / 更新比对）。
-const RELEASE_VERSION: &str = "1.3.0";
+const RELEASE_VERSION: &str = "1.3.1";
 pub(crate) const RELEASE_VERSION_VALUE: &str = RELEASE_VERSION;
 
 #[path = "qianhang_standalone.rs"]

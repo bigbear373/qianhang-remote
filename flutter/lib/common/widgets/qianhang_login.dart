@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -435,7 +434,7 @@ class _QianHangLoginFormState extends State<QianHangLoginForm> {
                     border: Border.all(color: qhBorder),
                   ),
                   child: _captchaSvg.isNotEmpty
-                      ? SvgPicture.string(_captchaSvg, width: 108, height: 42, fit: BoxFit.contain)
+                      ? QhCaptchaSvg(svg: _captchaSvg, width: 108, height: 42)
                       : Icon(Icons.refresh, size: 20, color: _captchaLoading ? qhBorder : qhSub),
                 ),
               ),

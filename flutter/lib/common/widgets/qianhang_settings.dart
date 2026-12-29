@@ -380,34 +380,27 @@ class _QianHangRemoteSettingsState extends State<QianHangRemoteSettings> {
             ],
           ),
           const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: QhSelectCard(
-                  selected: _mode == 'free',
-                  enabled: !_busy,
-                  leading: Icon(Icons.link, size: 18, color: _mode == 'free' ? qhAccent : qhSub),
-                  title: '免费 P2P',
-                  subtitle: '直连免费',
-                  onTap: () {
-                    if (_mode != 'free') _setFree();
-                  },
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: QhSelectCard(
-                  selected: _mode == 'paid',
-                  enabled: !_busy,
-                  leading: Icon(Icons.bolt, size: 18, color: _mode == 'paid' ? qhAccent : qhSub),
-                  title: '中继付费',
-                  subtitle: '仅控制端计费',
-                  onTap: () {
-                    if (_mode != 'paid') _selectPaid();
-                  },
-                ),
-              ),
-            ],
+          QhChoicePair(
+            first: QhSelectCard(
+              selected: _mode == 'free',
+              enabled: !_busy,
+              leading: Icon(Icons.link, size: 18, color: _mode == 'free' ? qhAccent : qhSub),
+              title: '免费 P2P',
+              subtitle: '直连免费',
+              onTap: () {
+                if (_mode != 'free') _setFree();
+              },
+            ),
+            second: QhSelectCard(
+              selected: _mode == 'paid',
+              enabled: !_busy,
+              leading: Icon(Icons.bolt, size: 18, color: _mode == 'paid' ? qhAccent : qhSub),
+              title: '中继付费',
+              subtitle: '仅控制端计费',
+              onTap: () {
+                if (_mode != 'paid') _selectPaid();
+              },
+            ),
           ),
           if (_mode == 'paid') ...[
             const SizedBox(height: 12),

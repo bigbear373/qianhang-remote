@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
@@ -376,4 +378,298 @@ class QhTierCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 两张选择卡的自适应排列：宽度足够时左右并排，窄屏（手机端弹窗/设置页）上下堆叠。
+class QhChoicePair extends StatelessWidget {
+  const QhChoicePair({
+    Key? key,
+    required this.first,
+    required this.second,
+    this.breakpoint = 340,
+  }) : super(key: key);
+
+  final Widget first;
+  final Widget second;
+  final double breakpoint;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < breakpoint) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [first, const SizedBox(height: 10), second],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: first),
+            const SizedBox(width: 10),
+            Expanded(child: second),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 图形验证码：后端返回的 SVG 用 <text> 画字符，而 flutter_svg 不支持 <text>（只剩白底）。
+/// 这里解析后端 SVG 的 rect / path / text 后用 Canvas 自绘，按 viewBox 等比缩放。
+class QhCaptchaSvg extends StatelessWidget {
+  const QhCaptchaSvg({
+    Key? key,
+    required this.svg,
+    this.width = 108,
+    this.height = 42,
+  }) : super(key: key);
+
+  final String svg;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final data = _QhCaptchaData.parse(svg);
+    if (data == null) return const SizedBox.shrink();
+    return SizedBox(
+      width: width,
+      height: height,
+      child: CustomPaint(painter: _QhCaptchaPainter(data)),
+    );
+  }
+}
+
+class _QhCaptchaLine {
+  const _QhCaptchaLine({
+    required this.x0,
+    required this.y0,
+    required this.cx,
+    required this.cy,
+    required this.x1,
+    required this.y1,
+    required this.color,
+    required this.strokeWidth,
+  });
+
+  final double x0;
+  final double y0;
+  final double cx;
+  final double cy;
+  final double x1;
+  final double y1;
+  final Color color;
+  final double strokeWidth;
+}
+
+class _QhCaptchaGlyph {
+  const _QhCaptchaGlyph({
+    required this.text,
+    required this.x,
+    required this.y,
+    required this.fontSize,
+    required this.color,
+    required this.fontWeight,
+    required this.rotateDeg,
+    required this.rotateCx,
+    required this.rotateCy,
+  });
+
+  final String text;
+  final double x;
+  final double y;
+  final double fontSize;
+  final Color color;
+  final FontWeight fontWeight;
+  final double rotateDeg;
+  final double rotateCx;
+  final double rotateCy;
+}
+
+class _QhCaptchaData {
+  const _QhCaptchaData({
+    required this.vbWidth,
+    required this.vbHeight,
+    required this.background,
+    required this.lines,
+    required this.glyphs,
+  });
+
+  final double vbWidth;
+  final double vbHeight;
+  final Color background;
+  final List<_QhCaptchaLine> lines;
+  final List<_QhCaptchaGlyph> glyphs;
+
+  static _QhCaptchaData? parse(String svg) {
+    final s = svg.trim();
+    if (s.isEmpty) return null;
+    var vbW = 120.0;
+    var vbH = 44.0;
+    final vb = RegExp(r'viewBox\s*=\s*"\s*[-.\d]+\s+[-.\d]+\s+([\d.]+)\s+([\d.]+)\s*"').firstMatch(s);
+    if (vb != null) {
+      vbW = double.tryParse(vb.group(1) ?? '') ?? vbW;
+      vbH = double.tryParse(vb.group(2) ?? '') ?? vbH;
+    }
+
+    var background = Colors.white;
+    final rect = RegExp(r'<rect\b([^>]*)/?>').firstMatch(s);
+    if (rect != null) {
+      background = _qhParseColor(_qhSvgAttr(rect.group(1) ?? '', 'fill')) ?? background;
+    }
+
+    final lines = <_QhCaptchaLine>[];
+    for (final m in RegExp(r'<path\b([^>]*)/?>').allMatches(s)) {
+      final attrs = m.group(1) ?? '';
+      final d = _qhSvgAttr(attrs, 'd') ?? '';
+      final stroke = _qhSvgAttr(attrs, 'stroke');
+      final pm = RegExp(r'M\s*(-?[\d.]+)[ ,]+(-?[\d.]+)\s*Q\s*(-?[\d.]+)[ ,]+(-?[\d.]+)[ ,]+(-?[\d.]+)[ ,]+(-?[\d.]+)').firstMatch(d);
+      final color = _qhParseColor(stroke);
+      if (pm == null || color == null) continue;
+      lines.add(_QhCaptchaLine(
+        x0: double.parse(pm.group(1)!),
+        y0: double.parse(pm.group(2)!),
+        cx: double.parse(pm.group(3)!),
+        cy: double.parse(pm.group(4)!),
+        x1: double.parse(pm.group(5)!),
+        y1: double.parse(pm.group(6)!),
+        color: color,
+        strokeWidth: double.tryParse(_qhSvgAttr(attrs, 'stroke-width') ?? '') ?? 1,
+      ));
+    }
+
+    final glyphs = <_QhCaptchaGlyph>[];
+    for (final m in RegExp(r'<text\b([^>]*)>([\s\S]*?)</text>').allMatches(s)) {
+      final attrs = m.group(1) ?? '';
+      final raw = _qhXmlUnescape(m.group(2) ?? '').trim();
+      if (raw.isEmpty) continue;
+      final x = double.tryParse(_qhSvgAttr(attrs, 'x') ?? '') ?? 0;
+      final y = double.tryParse(_qhSvgAttr(attrs, 'y') ?? '') ?? 0;
+      final fontSize = double.tryParse(_qhSvgAttr(attrs, 'font-size') ?? '') ?? 24;
+      final weight = int.tryParse(_qhSvgAttr(attrs, 'font-weight') ?? '') ?? 500;
+      var rotateDeg = 0.0;
+      var rotateCx = x;
+      var rotateCy = y;
+      final tf = _qhSvgAttr(attrs, 'transform') ?? '';
+      final rm = RegExp(r'rotate\(\s*(-?[\d.]+)(?:[ ,]+(-?[\d.]+)[ ,]+(-?[\d.]+))?\s*\)').firstMatch(tf);
+      if (rm != null) {
+        rotateDeg = double.tryParse(rm.group(1) ?? '') ?? 0;
+        rotateCx = double.tryParse(rm.group(2) ?? '') ?? x;
+        rotateCy = double.tryParse(rm.group(3) ?? '') ?? y;
+      }
+      glyphs.add(_QhCaptchaGlyph(
+        text: raw,
+        x: x,
+        y: y,
+        fontSize: fontSize,
+        color: _qhParseColor(_qhSvgAttr(attrs, 'fill')) ?? Colors.black,
+        fontWeight: weight >= 600 ? FontWeight.w600 : FontWeight.w500,
+        rotateDeg: rotateDeg,
+        rotateCx: rotateCx,
+        rotateCy: rotateCy,
+      ));
+    }
+    if (glyphs.isEmpty && lines.isEmpty) return null;
+    return _QhCaptchaData(
+      vbWidth: vbW,
+      vbHeight: vbH,
+      background: background,
+      lines: lines,
+      glyphs: glyphs,
+    );
+  }
+}
+
+String? _qhSvgAttr(String attrs, String name) {
+  final m = RegExp('(?:^|\\s)' + name + '\\s*=\\s*"([^"]*)"').firstMatch(attrs);
+  return m?.group(1);
+}
+
+String _qhXmlUnescape(String raw) {
+  return raw
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&apos;', "'")
+      .replaceAll('&amp;', '&');
+}
+
+Color? _qhParseColor(String? raw) {
+  final v = (raw ?? '').trim();
+  if (v.isEmpty) return null;
+  if (v == 'none' || v == 'transparent') return Colors.transparent;
+  if (v.startsWith('#')) {
+    final hex = v.substring(1);
+    if (hex.length == 3) {
+      final r = int.tryParse('${hex[0]}${hex[0]}', radix: 16);
+      final g = int.tryParse('${hex[1]}${hex[1]}', radix: 16);
+      final b = int.tryParse('${hex[2]}${hex[2]}', radix: 16);
+      if (r != null && g != null && b != null) {
+        return Color.fromARGB(255, r, g, b);
+      }
+    } else if (hex.length == 6) {
+      final n = int.tryParse(hex, radix: 16);
+      if (n != null) return Color(0xFF000000 | n);
+    } else if (hex.length == 8) {
+      final n = int.tryParse(hex, radix: 16);
+      if (n != null) return Color(n);
+    }
+  }
+  return null;
+}
+
+class _QhCaptchaPainter extends CustomPainter {
+  _QhCaptchaPainter(this.data);
+
+  final _QhCaptchaData data;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (data.vbWidth <= 0 || data.vbHeight <= 0) return;
+    final scale = math.min(size.width / data.vbWidth, size.height / data.vbHeight);
+    if (scale <= 0) return;
+    canvas.save();
+    canvas.translate((size.width - data.vbWidth * scale) / 2, (size.height - data.vbHeight * scale) / 2);
+    canvas.scale(scale);
+    canvas.drawRect(Rect.fromLTWH(0, 0, data.vbWidth, data.vbHeight), Paint()..color = data.background);
+    for (final l in data.lines) {
+      final paint = Paint()
+        ..color = l.color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = l.strokeWidth;
+      final path = Path()
+        ..moveTo(l.x0, l.y0)
+        ..quadraticBezierTo(l.cx, l.cy, l.x1, l.y1);
+      canvas.drawPath(path, paint);
+    }
+    for (final g in data.glyphs) {
+      canvas.save();
+      canvas.translate(g.rotateCx, g.rotateCy);
+      canvas.rotate(g.rotateDeg * math.pi / 180);
+      canvas.translate(g.x - g.rotateCx, g.y - g.rotateCy);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: g.text,
+          style: TextStyle(
+            fontSize: g.fontSize,
+            fontWeight: g.fontWeight,
+            color: g.color,
+            fontFamily: 'Georgia',
+            fontFamilyFallback: const ['Times New Roman', 'serif'],
+            height: 1.0,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final baseline = tp.computeDistanceToActualBaseline(TextBaseline.alphabetic);
+      tp.paint(canvas, Offset(0, -(baseline.isFinite ? baseline : g.fontSize * 0.8)));
+      canvas.restore();
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _QhCaptchaPainter oldDelegate) => oldDelegate.data != data;
 }
